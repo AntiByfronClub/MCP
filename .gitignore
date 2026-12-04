@@ -1,0 +1,60 @@
+# Build artifacts
+build/
+x64/
+Win32/
+Debug/
+Release/
+**/build/
+**/.vsbuild/
+**/obj/
+**/bin/
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.iobj
+*.ipdb
+*.obj
+*.pch
+*.idb
+*.res
+*.tlog
+*.log
+*.recipe
+*.lastbuildstate
+*.cache
+*.FileListAbsolute.txt
+
+# Keep vendored third-party binaries
+!third_party/**/*.lib
+!third_party/tovek/decompiler.exe
+
+# IDE & editors
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.vcxproj.user
+*.aps
+*.sdf
+*.opensdf
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & local scratch
+Thumbs.db
+Desktop.ini
+.DS_Store
+.freebuff/
+prompt.txt
+PLAN.md
