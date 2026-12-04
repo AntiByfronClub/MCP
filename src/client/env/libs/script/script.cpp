@@ -31,7 +31,46 @@
 #include "core/scheduler/scheduler.hpp"
 #include "utils/utils.hpp"
 
+#include <chrono>
+#include <cmath>
 #include <lmem.h>
+
+#include <chrono>
+#include <cmath>
+
+namespace
+{
+struct ScopedPerfTimer
+{
+    const char* label;
+    std::chrono::steady_clock::time_point start;
+    explicit ScopedPerfTimer(const char* name) : label(name), start(std::chrono::steady_clock::now()) {}
+    ~ScopedPerfTimer()
+    {
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (ms >= 80)
+            LOGF("Perf", "%s took %lldms", label, static_cast<long long>(ms));
+    }
+};
+} // namespace
+
+namespace
+{
+struct ScopedPerfTimer
+{
+    const char* label;
+    std::chrono::steady_clock::time_point start;
+    explicit ScopedPerfTimer(const char* name) : label(name), start(std::chrono::steady_clock::now()) {}
+    ~ScopedPerfTimer()
+    {
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (ms >= 80)
+            LOGF("Perf", "%s took %lldms", label, static_cast<long long>(ms));
+    }
+};
+} // namespace
 
 static LuaTable* RenvCache = nullptr;
 static lua_State* RenvCacheState = nullptr;
@@ -590,6 +629,7 @@ int getloadedmodules(lua_State* L)
 
 __forceinline int getscripts(lua_State* L)
 {
+    ScopedPerfTimer perfTimer("getscripts");
 
     CoreAnchors anchors;
     CaptureCoreAnchors(L, anchors);
@@ -783,6 +823,7 @@ void PushGCObjects(lua_State* L, bool includeTables)
 
 int getgc(lua_State* L)
 {
+    ScopedPerfTimer perfTimer("getgc");
     PushGCObjects(L, luaL_optboolean(L, 1, false));
     return 1;
 };
@@ -1759,51 +1800,97 @@ inline bool tableHasKeys(lua_State* L, int tableIndex, int keysIndex)
     return true;
 }
 
+inline bool tvalue_equal_fast(const TValue* a, const TValue* b)
+{
+    if (!a || !b)
+        return false;
+    if (ttype(a) != ttype(b))
+        return false;
+    switch (ttype(a))
+    {
+    case LUA_TNIL:
+        return true;
+    case LUA_TBOOLEAN:
+        return bvalue(a) == bvalue(b);
+    case LUA_TNUMBER:
+    {
+        const double na = nvalue(a);
+        const double nb = nvalue(b);
+        return (na == nb) || (std::isnan(na) && std::isnan(nb));
+    }
+    case LUA_TSTRING:
+        return tsvalue(a) == tsvalue(b);
+    case LUA_TLIGHTUSERDATA:
+        return pvalue(a) == pvalue(b);
+    case LUA_TVECTOR:
+    {
+        const float* va = vvalue(a);
+        const float* vb = vvalue(b);
+        auto eqf = [](float x, float y) { return (x == y) || (std::isnan(x) && std::isnan(y)); };
+        return eqf(va[0], vb[0]) && eqf(va[1], vb[1]) && eqf(va[2], vb[2]);
+    }
+    default:
+        return gcvalue(a) == gcvalue(b);
+    }
+}
+
 inline bool tableHasValues(lua_State* L, int tableIndex, int valuesIndex)
 {
     if (!lua_istable(L, valuesIndex))
         return true;
 
-    tableIndex = lua_absindex(L, tableIndex);
+    const TValue* tblObj = luaA_toobject(L, tableIndex);
+    if (!tblObj || !ttistable(tblObj))
+        return false;
+    LuaTable* t = hvalue(tblObj);
+    if (!t)
+        return false;
+
     valuesIndex = lua_absindex(L, valuesIndex);
-
-    lua_newtable(L);
-    const int tempTableIndex = lua_gettop(L);
-    int valueCount = 0;
-
-    lua_pushnil(L);
-    while (lua_next(L, tableIndex) != 0)
-    {
-        lua_rawseti(L, tempTableIndex, ++valueCount);
-    }
+    const int arraySize = t->sizearray;
+    const TValue* arr = t->array;
+    const int nodeCount = sizenode(t);
+    const LuaNode* nodes = t->node;
 
     lua_pushnil(L);
     while (lua_next(L, valuesIndex) != 0)
     {
+        const TValue* wanted = luaA_toobject(L, -1);
         bool found = false;
 
-        for (int i = 1; i <= valueCount; ++i)
+        if (arr)
         {
-            lua_rawgeti(L, tempTableIndex, i);
-            const bool equal = lua_equal_tuff(L, -1, -2);
-            lua_pop(L, 1);
-
-            if (equal)
+            for (int i = 0; i < arraySize; ++i)
             {
-                found = true;
-                break;
+                if (!ttisnil(&arr[i]) && tvalue_equal_fast(&arr[i], wanted))
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if (!found && nodes)
+        {
+            for (int i = 0; i < nodeCount; ++i)
+            {
+                const TValue* val = &nodes[i].val;
+                if (!ttisnil(val) && tvalue_equal_fast(val, wanted))
+                {
+                    found = true;
+                    break;
+                }
             }
         }
 
         lua_pop(L, 1);
         if (!found)
         {
-            lua_pop(L, 2);
+            lua_pop(L, 1); // pop key
             return false;
         }
     }
 
-    lua_pop(L, 1);
     return true;
 }
 
@@ -1837,6 +1924,11 @@ inline bool tableHasMetatable(lua_State* L, int tableIndex, int expectedMT)
 {
     if (lua_isnil(L, expectedMT))
         return true;
+
+    const TValue* tblObj = luaA_toobject(L, tableIndex);
+    const TValue* mtObj = luaA_toobject(L, expectedMT);
+    if (tblObj && ttistable(tblObj) && mtObj && ttistable(mtObj))
+        return hvalue(tblObj)->metatable == hvalue(mtObj);
 
     tableIndex = lua_absindex(L, tableIndex);
     expectedMT = lua_absindex(L, expectedMT);
@@ -1911,29 +2003,6 @@ inline std::string getFunctionName(lua_State* L, int funcIndex)
     return result;
 }
 
-inline bool tvalue_equal_fast(lua_State* L, const TValue* a, const TValue* b)
-{
-    if (ttype(a) != ttype(b))
-        return false;
-    switch (ttype(a))
-    {
-    case LUA_TNIL:
-        return true;
-    case LUA_TBOOLEAN:
-        return bvalue(a) == bvalue(b);
-    case LUA_TNUMBER:
-        return nvalue(a) == nvalue(b);
-    case LUA_TSTRING:
-        return tsvalue(a) == tsvalue(b);
-    case LUA_TLIGHTUSERDATA:
-        return pvalue(a) == pvalue(b);
-    case LUA_TVECTOR:
-        return vvalue(a)[0] == vvalue(b)[0] && vvalue(a)[1] == vvalue(b)[1] && vvalue(a)[2] == vvalue(b)[2];
-    default:
-        return gcvalue(a) == gcvalue(b);
-    }
-}
-
 inline bool functionHasConstants(lua_State* L, int funcIndex, int constantsIndex)
 {
     if (!lua_istable(L, constantsIndex))
@@ -1947,6 +2016,8 @@ inline bool functionHasConstants(lua_State* L, int funcIndex, int constantsIndex
         return false;
 
     Proto* p = cl->l.p;
+    const TValue* k = p->k;
+    const int sizek = p->sizek;
     constantsIndex = lua_absindex(L, constantsIndex);
 
     lua_pushnil(L);
@@ -1954,12 +2025,19 @@ inline bool functionHasConstants(lua_State* L, int funcIndex, int constantsIndex
     {
         const TValue* wanted = luaA_toobject(L, -1);
         bool found = false;
-        for (int i = 0; i < p->sizek; ++i)
+        if (k && sizek > 0)
         {
-            if (tvalue_equal_fast(L, &p->k[i], wanted))
+            for (int i = 0; i < sizek; ++i)
             {
-                found = true;
-                break;
+                const TValue* kv = &k[i];
+                // debug.getconstants masks function/table constants as nil.
+                if (kv->tt == LUA_TFUNCTION || kv->tt == LUA_TTABLE)
+                    continue;
+                if (tvalue_equal_fast(kv, wanted))
+                {
+                    found = true;
+                    break;
+                }
             }
         }
         lua_pop(L, 1);
@@ -1995,8 +2073,13 @@ inline bool functionHasUpvalues(lua_State* L, int funcIndex, int upvaluesIndex)
         {
             const TValue* uv = &cl->l.uprefs[i];
             if (ttisupval(uv))
-                uv = upvalue(uv)->v;
-            if (tvalue_equal_fast(L, uv, wanted))
+            {
+                UpVal* u = upvalue(uv);
+                if (!u || !u->v)
+                    continue;
+                uv = u->v;
+            }
+            if (tvalue_equal_fast(uv, wanted))
             {
                 found = true;
                 break;
@@ -2015,6 +2098,7 @@ inline bool functionHasUpvalues(lua_State* L, int funcIndex, int upvaluesIndex)
 
 inline int filtergc(lua_State* L)
 {
+    ScopedPerfTimer perfTimer("filtergc");
     luaL_checkany(L, 1);
 
     constexpr int filterOptions = 2;
@@ -2097,16 +2181,16 @@ inline int filtergc(lua_State* L)
             bool passed = true;
             const int currentTable = lua_gettop(L);
 
-            if (passed && keysIdx)
-                passed = FilterGCUtils::tableHasKeys(L, currentTable, keysIdx);
-            if (passed && valuesIdx)
-                passed = FilterGCUtils::tableHasValues(L, currentTable, valuesIdx);
-            if (passed && kvpIdx)
-                passed = FilterGCUtils::tableHasKeyValuePairs(L, currentTable, kvpIdx);
             if (passed && metaIdx)
                 passed = FilterGCUtils::tableHasMetatable(L, currentTable, metaIdx);
+            if (passed && keysIdx)
+                passed = FilterGCUtils::tableHasKeys(L, currentTable, keysIdx);
+            if (passed && kvpIdx)
+                passed = FilterGCUtils::tableHasKeyValuePairs(L, currentTable, kvpIdx);
             if (passed && keyTypesIdx)
                 passed = FilterGCUtils::tableHasKeyTypes(L, currentTable, keyTypesIdx);
+            if (passed && valuesIdx)
+                passed = FilterGCUtils::tableHasValues(L, currentTable, valuesIdx);
 
             if (passed)
             {

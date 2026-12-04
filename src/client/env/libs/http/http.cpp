@@ -2,6 +2,7 @@
 
 #include "client/env/libs/http/helpers/gzip.hpp"
 
+#include <chrono>
 #include <mutex>
 #include <unordered_map>
 
@@ -147,11 +148,11 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
     std::string scheme_host = p.scheme + ("://") + p.host + (":") + std::to_string(p.port);
     std::string ct = content_type.empty() ? ("application/octet-stream") : content_type;
 
+    const auto startTime = std::chrono::steady_clock::now();
     try
     {
         httplib::Client cli(scheme_host);
         cli.set_address_family(AF_INET);
-        cli.set_keep_alive(true);
         cli.set_follow_location(true);
         cli.set_connection_timeout(5, 0);
         cli.set_read_timeout(15, 0);
@@ -222,6 +223,12 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
     {
         result.error = ("request failed: unknown exception");
     }
+
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+    if (elapsedMs >= 80)
+        LOGF("Perf", "HTTP %s took %lldms (status=%d)", url.c_str(), static_cast<long long>(elapsedMs),
+             result.status_code);
 
     return result;
 }
