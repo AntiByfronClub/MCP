@@ -183,15 +183,18 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         0,
     };
 
-    const float font_size = 15.0f * dpi_scale;
+    const float font_size = 15.5f * dpi_scale;
 
     ImFontConfig main_cfg;
-    main_cfg.OversampleH = 2;
-    main_cfg.OversampleV = 1;
+    main_cfg.OversampleH = 3;
+    main_cfg.OversampleV = 2;
     main_cfg.PixelSnapH = true;
+    main_cfg.RasterizerMultiply = 1.12f;
 
     ImFont* ui_font = nullptr;
-    if (font_exists("C:\\Windows\\Fonts\\segoeui.ttf"))
+    if (font_exists("C:\\Windows\\Fonts\\seguisb.ttf"))
+        ui_font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", font_size, &main_cfg, ui_ranges);
+    else if (font_exists("C:\\Windows\\Fonts\\segoeui.ttf"))
         ui_font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", font_size, &main_cfg, ui_ranges);
 
     if (!ui_font)
@@ -201,6 +204,8 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     {
         ImFontConfig icon_cfg;
         icon_cfg.MergeMode = true;
+        icon_cfg.OversampleH = 2;
+        icon_cfg.OversampleV = 2;
         icon_cfg.PixelSnapH = true;
         io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segmdl2.ttf", font_size, &icon_cfg, icon_ranges);
     }
@@ -208,9 +213,20 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     if (font_exists("C:\\Windows\\Fonts\\consola.ttf"))
     {
         ImFontConfig mono_cfg;
-        mono_cfg.OversampleH = 2;
+        mono_cfg.OversampleH = 3;
+        mono_cfg.OversampleV = 2;
         mono_cfg.PixelSnapH = true;
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.0f * dpi_scale, &mono_cfg, ui_ranges);
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.5f * dpi_scale, &mono_cfg, ui_ranges);
+    }
+
+    if (font_exists("C:\\Windows\\Fonts\\segoeuib.ttf"))
+    {
+        ImFontConfig bold_cfg;
+        bold_cfg.OversampleH = 3;
+        bold_cfg.OversampleV = 2;
+        bold_cfg.PixelSnapH = true;
+        bold_cfg.RasterizerMultiply = 1.15f;
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 16.0f * dpi_scale, &bold_cfg, ui_ranges);
     }
 
     io.Fonts->Build();
@@ -249,34 +265,34 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
 
     ImVec4* colors = style.Colors;
-    colors[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.91f, 1.00f);
-    colors[ImGuiCol_TextDisabled] = ImVec4(0.52f, 0.53f, 0.55f, 1.00f);
-    colors[ImGuiCol_WindowBg] = ImVec4(0.071f, 0.071f, 0.071f, 1.00f); // #121212
-    colors[ImGuiCol_ChildBg] = ImVec4(0.078f, 0.078f, 0.078f, 1.00f);  // #141414
-    colors[ImGuiCol_PopupBg] = ImVec4(0.086f, 0.086f, 0.086f, 1.00f);  // #161616
-    colors[ImGuiCol_Border] = ImVec4(1.00f, 1.00f, 1.00f, 0.08f);
+    colors[ImGuiCol_Text] = ImVec4(0.949f, 0.957f, 0.973f, 1.00f);         // #f2f4f8
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.353f, 0.376f, 0.420f, 1.00f); // #5a606b
+    colors[ImGuiCol_WindowBg] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);     // #000000
+    colors[ImGuiCol_ChildBg] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);      // #000000
+    colors[ImGuiCol_PopupBg] = ImVec4(0.039f, 0.039f, 0.047f, 1.00f);      // #0a0a0c
+    colors[ImGuiCol_Border] = ImVec4(0.176f, 0.176f, 0.200f, 1.00f);       // #2d2d33
     colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    colors[ImGuiCol_FrameBg] = ImVec4(1.00f, 1.00f, 1.00f, 0.045f);
-    colors[ImGuiCol_FrameBgHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.075f);
-    colors[ImGuiCol_FrameBgActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.11f);
-    colors[ImGuiCol_TitleBg] = ImVec4(0.071f, 0.071f, 0.071f, 1.00f);
-    colors[ImGuiCol_TitleBgActive] = ImVec4(0.071f, 0.071f, 0.071f, 1.00f);
-    colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.071f, 0.071f, 0.071f, 1.00f);
-    colors[ImGuiCol_MenuBarBg] = ImVec4(0.078f, 0.078f, 0.078f, 1.00f);
+    colors[ImGuiCol_FrameBg] = ImVec4(0.031f, 0.031f, 0.039f, 1.00f);        // #08080a
+    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.078f, 0.078f, 0.090f, 1.00f); // #141417
+    colors[ImGuiCol_FrameBgActive] = ImVec4(0.106f, 0.106f, 0.122f, 1.00f);  // #1b1b1f
+    colors[ImGuiCol_TitleBg] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);
+    colors[ImGuiCol_TitleBgActive] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);
+    colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);
+    colors[ImGuiCol_MenuBarBg] = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);
     colors[ImGuiCol_ScrollbarBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    colors[ImGuiCol_ScrollbarGrab] = ImVec4(1.00f, 1.00f, 1.00f, 0.12f);
-    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.20f);
-    colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.28f);
-    colors[ImGuiCol_CheckMark] = ImVec4(0.92f, 0.92f, 0.93f, 1.00f);
-    colors[ImGuiCol_SliderGrab] = ImVec4(0.80f, 0.80f, 0.82f, 1.00f);
-    colors[ImGuiCol_SliderGrabActive] = ImVec4(0.95f, 0.95f, 0.96f, 1.00f);
-    colors[ImGuiCol_Button] = ImVec4(1.00f, 1.00f, 1.00f, 0.055f);
-    colors[ImGuiCol_ButtonHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.11f);
-    colors[ImGuiCol_ButtonActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.16f);
-    colors[ImGuiCol_Header] = ImVec4(1.00f, 1.00f, 1.00f, 0.07f);
-    colors[ImGuiCol_HeaderHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.11f);
-    colors[ImGuiCol_HeaderActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.15f);
-    colors[ImGuiCol_Separator] = ImVec4(1.00f, 1.00f, 1.00f, 0.07f);
+    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.176f, 0.176f, 0.200f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.26f, 0.26f, 0.30f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.35f, 0.35f, 0.40f, 1.00f);
+    colors[ImGuiCol_CheckMark] = ImVec4(0.345f, 0.651f, 1.000f, 1.00f); // #58a6ff
+    colors[ImGuiCol_SliderGrab] = ImVec4(0.345f, 0.651f, 1.000f, 1.00f);
+    colors[ImGuiCol_SliderGrabActive] = ImVec4(0.50f, 0.74f, 1.00f, 1.00f);
+    colors[ImGuiCol_Button] = ImVec4(0.031f, 0.031f, 0.039f, 1.00f);
+    colors[ImGuiCol_ButtonHovered] = ImVec4(0.078f, 0.078f, 0.090f, 1.00f);
+    colors[ImGuiCol_ButtonActive] = ImVec4(0.106f, 0.106f, 0.122f, 1.00f);
+    colors[ImGuiCol_Header] = ImVec4(0.078f, 0.078f, 0.090f, 1.00f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(0.106f, 0.106f, 0.122f, 1.00f);
+    colors[ImGuiCol_HeaderActive] = ImVec4(0.14f, 0.14f, 0.16f, 1.00f);
+    colors[ImGuiCol_Separator] = ImVec4(0.118f, 0.118f, 0.133f, 1.00f); // #1e1e22
     colors[ImGuiCol_SeparatorHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.16f);
     colors[ImGuiCol_SeparatorActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.24f);
     colors[ImGuiCol_ResizeGrip] = ImVec4(1.00f, 1.00f, 1.00f, 0.00f);
@@ -368,6 +384,17 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     if (show_ui)
         ui::c_ui::draw();
 
+    // Sync focus transitions even when show_ui is toggled from inside ui.cpp (e.g. close/hide button).
+    static bool last_show_ui = false;
+    if (show_ui != last_show_ui && graphics->org_window_proc && graphics->window_handle)
+    {
+        last_show_ui = show_ui;
+        if (show_ui)
+            CallWindowProc(graphics->org_window_proc, graphics->window_handle, WM_KILLFOCUS, 0, 0);
+        else
+            CallWindowProc(graphics->org_window_proc, graphics->window_handle, WM_SETFOCUS, 0, 0);
+    }
+
     ImGui::RenderNotifications();
 
     ImGui::Render();
@@ -385,12 +412,50 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_resize_buffers(IDXGISwapCh
     return graphics->org_resize_buffer(swapchain, buffer_count, width, height, fmt, flags);
 }
 
+namespace
+{
+void release_held_game_inputs(HWND hwnd, WNDPROC org_proc)
+{
+    if (!org_proc)
+        return;
+
+    for (UINT vk = 0x08; vk < 0xFF; ++vk)
+    {
+        if (vk == VK_INSERT || vk == VK_END || vk == VK_F2)
+            continue;
+        if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000)
+        {
+            const UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            const LPARAM up_lparam = static_cast<LPARAM>(1u | ((sc & 0xFFu) << 16) | (1u << 30) | (1u << 31));
+            CallWindowProc(org_proc, hwnd, WM_KEYUP, vk, up_lparam);
+        }
+    }
+
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        CallWindowProc(org_proc, hwnd, WM_LBUTTONUP, 0, 0);
+    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        CallWindowProc(org_proc, hwnd, WM_RBUTTONUP, 0, 0);
+    if (GetAsyncKeyState(VK_MBUTTON) & 0x8000)
+        CallWindowProc(org_proc, hwnd, WM_MBUTTONUP, 0, 0);
+
+    // Flush Roblox's internal UserInputService / RawInput held-key state immediately.
+    CallWindowProc(org_proc, hwnd, WM_KILLFOCUS, 0, 0);
+}
+} // namespace
+
 LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     if (msg == WM_KEYDOWN)
     {
         if (wparam == VK_INSERT || wparam == VK_END || wparam == VK_F2)
+        {
             show_ui = !show_ui;
+            if (show_ui)
+                release_held_game_inputs(hwnd, graphics->org_window_proc);
+            else if (graphics->org_window_proc)
+                CallWindowProc(graphics->org_window_proc, hwnd, WM_SETFOCUS, 0, 0);
+            return true;
+        }
     }
 
     if (msg == WM_DPICHANGED)
@@ -398,29 +463,35 @@ LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT 
         dpi_scale = LOWORD(wparam) / 96.0f;
     }
 
-    if (show_ui && ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam))
-        return true;
-
-    switch (msg)
+    if (show_ui && ImGui::GetCurrentContext())
     {
-    case 522:
-    case 513:
-    case 533:
-    case 514:
-    case 134:
-    case 516:
-    case 517:
-    case 258:
-    case 257:
-    case 132:
-    case 127:
-    case 255:
-    case 523:
-    case 524:
-    case 793:
-        if (show_ui)
+        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam);
+
+        switch (msg)
+        {
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+        case WM_CHAR:
+        case WM_DEADCHAR:
+        case WM_SYSCHAR:
+        case WM_INPUT:
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONDBLCLK:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
             return true;
-        break;
+        // Let WM_KEYUP / WM_SYSKEYUP / mouse-up messages pass through so Roblox
+        // never gets stuck thinking a key or button is still held down.
+        default:
+            break;
+        }
     }
 
     return CallWindowProc(graphics->org_window_proc, hwnd, msg, wparam, lparam);
