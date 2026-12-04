@@ -2263,8 +2263,18 @@ inline int filtergc(lua_State* L)
 
             if (passed && requiredName)
             {
-                const std::string funcName = FilterGCUtils::getFunctionName(L, currentFunc);
-                passed = funcName.find(requiredName) != std::string::npos;
+                const char* fnName = nullptr;
+                if (isCClosure)
+                {
+                    TString* ts = currentClosure->c.debugname;
+                    fnName = ts ? getstr(ts) : nullptr;
+                }
+                else if (currentClosure->l.p)
+                {
+                    TString* ts = currentClosure->l.p->debugname;
+                    fnName = ts ? getstr(ts) : nullptr;
+                }
+                passed = fnName && std::strstr(fnName, requiredName) != nullptr;
             }
 
             if (passed && scriptIdx)

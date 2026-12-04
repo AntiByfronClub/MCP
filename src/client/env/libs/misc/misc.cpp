@@ -173,7 +173,7 @@ static std::string Send(const std::string& payload, const std::string& scriptNam
                 status = 0;
                 return "-- local decompiler (127.0.0.1:3000) did not answer in time";
             }
-            Sleep(250);
+            Sleep(30);
             continue;
         }
 
@@ -1138,6 +1138,37 @@ int decompile(lua_State* L)
         if (lua_type(L, 2) == LUA_TSTRING)
             scriptName = lua_tostring(L, 2);
     }
+    if (lua_isyieldable(L))
+    {
+        return Yielding::YieldExecution(
+            L,
+            [bytecode = std::move(bytecode), scriptName = std::move(scriptName), start]() -> std::function<int(lua_State*)>
+            {
+                int status = 0;
+                std::string source = Tovek::Request(bytecode, scriptName, status);
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                std::string output;
+                if (status == 200)
+                {
+                    char header[96];
+                    std::snprintf(header, sizeof(header), "-- Seliware: Decompiled in %.1fs\n\n", elapsed);
+                    output = std::string(header) + source;
+                }
+                else
+                {
+                    output = "-- decompile failed";
+                    if (status > 0)
+                        output += " (HTTP " + std::to_string(status) + ")";
+                    output += ": " + source;
+                }
+                return [out = std::move(output)](lua_State* rL) -> int
+                {
+                    lua_pushlstring(rL, out.c_str(), out.size());
+                    return 1;
+                };
+            });
+    }
+
     int status = 0;
     std::string source = Tovek::Request(bytecode, scriptName, status);
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

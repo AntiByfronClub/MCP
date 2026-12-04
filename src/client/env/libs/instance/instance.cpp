@@ -47,7 +47,7 @@ int Instance::getinstances(lua_State* L)
 {
     luaL_trimstack(L, 0);
 
-    lua_newtable(L);
+    lua_createtable(L, 4096, 0);
     int resultIdx = lua_gettop(L);
     int index = 0;
 
@@ -60,19 +60,13 @@ int Instance::getinstances(lua_State* L)
         lua_pushnil(L);
         while (lua_next(L, -2) != 0)
         {
-            if (!lua_isnil(L, -1))
+            if (lua_type(L, -1) == LUA_TUSERDATA)
             {
-                lua_getglobal(L, ("typeof"));
-                lua_pushvalue(L, -2);
-                lua_pcall(L, 1, 1, 0);
-                bool isInst = lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), ("Instance")) == 0;
-                lua_pop(L, 1);
-
-                if (isInst)
+                const char* tn = luaL_typename(L, -1);
+                if (tn && strcmp(tn, ("Instance")) == 0)
                 {
-                    lua_pushinteger(L, ++index);
-                    lua_pushvalue(L, -2);
-                    lua_settable(L, resultIdx);
+                    lua_pushvalue(L, -1);
+                    lua_rawseti(L, resultIdx, ++index);
                 }
             }
             lua_pop(L, 1);
@@ -97,9 +91,8 @@ int Instance::getinstances(lua_State* L)
         }
         if (!found)
         {
-            lua_pushinteger(L, ++index);
-            lua_pushvalue(L, -2);
-            lua_settable(L, resultIdx);
+            lua_pushvalue(L, -1);
+            lua_rawseti(L, resultIdx, ++index);
         }
     }
     lua_pop(L, 1);
@@ -162,11 +155,8 @@ int Instance::getnilinstances(lua_State* L)
             continue;
         }
 
-        lua_getglobal(L, ("typeof"));
-        lua_pushvalue(L, -2);
-        const bool ok = lua_pcall(L, 1, 1, 0) == 0;
-        const bool isInst = ok && lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), ("Instance")) == 0;
-        lua_pop(L, 1);
+        const char* tn = luaL_typename(L, -1);
+        const bool isInst = tn && strcmp(tn, ("Instance")) == 0;
 
         if (isInst)
         {
