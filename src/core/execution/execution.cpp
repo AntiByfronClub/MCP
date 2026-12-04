@@ -4,6 +4,46 @@
 #include "core/globals.hpp"
 #include "core/scheduler/scheduler.hpp"
 
+#include <mutex>
+#include <unordered_map>
+
+namespace
+{
+struct BytecodeCacheKey
+{
+    uint64_t hash;
+    size_t length;
+    bool operator==(const BytecodeCacheKey& o) const
+    {
+        return hash == o.hash && length == o.length;
+    }
+};
+
+struct BytecodeCacheKeyHasher
+{
+    size_t operator()(const BytecodeCacheKey& k) const noexcept
+    {
+        return static_cast<size_t>(k.hash ^ (k.length * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+uint64_t HashSourceFnv1a(const std::string& s)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s)
+    {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::mutex g_BytecodeCacheMutex;
+std::unordered_map<BytecodeCacheKey, std::string, BytecodeCacheKeyHasher> g_BytecodeCache;
+constexpr size_t kMaxCachedSourceBytes = 512 * 1024;
+constexpr size_t kMaxCacheEntries = 48;
+} // namespace
+
 class BytecodeEncoder : public Luau::BytecodeEncoder
 {
     inline void encode(uint32_t* data, size_t count) override
@@ -21,21 +61,50 @@ class BytecodeEncoder : public Luau::BytecodeEncoder
     }
 };
 
+bool Execution::TryGetCachedBytecode(const std::string& Source, std::string& OutBytecode)
+{
+    if (Source.empty() || Source.size() > kMaxCachedSourceBytes)
+        return false;
+
+    const BytecodeCacheKey key{HashSourceFnv1a(Source), Source.size()};
+    std::lock_guard<std::mutex> lock(g_BytecodeCacheMutex);
+    auto it = g_BytecodeCache.find(key);
+    if (it == g_BytecodeCache.end())
+        return false;
+    OutBytecode = it->second;
+    return true;
+}
+
 std::string Execution::CompileScript(std::string Source)
 {
+    std::string Cached;
+    if (TryGetCachedBytecode(Source, Cached))
+        return Cached;
+
     auto BytecodeEncoding = BytecodeEncoder();
     static const char* CommonGlobals[] = {"Game",   "Workspace", "game", "plugin", "script",
                                           "shared", "workspace", "_G",   "_ENV",   nullptr};
 
     Luau::CompileOptions Options;
     Options.debugLevel = (Source.size() >= 65536) ? 1 : 2;
-    Options.optimizationLevel = 1;
+    Options.optimizationLevel = (Source.size() >= 262144) ? 2 : 1;
     Options.mutableGlobals = CommonGlobals;
     Options.vectorLib = "Vector3";
     Options.vectorCtor = "new";
     Options.vectorType = "Vector3";
 
-    return Luau::compile(Source, Options, {}, &BytecodeEncoding);
+    std::string Bytecode = Luau::compile(Source, Options, {}, &BytecodeEncoding);
+
+    if (!Bytecode.empty() && Bytecode[0] != 0 && Source.size() <= kMaxCachedSourceBytes)
+    {
+        const BytecodeCacheKey key{HashSourceFnv1a(Source), Source.size()};
+        std::lock_guard<std::mutex> lock(g_BytecodeCacheMutex);
+        if (g_BytecodeCache.size() >= kMaxCacheEntries)
+            g_BytecodeCache.clear();
+        g_BytecodeCache.emplace(key, Bytecode);
+    }
+
+    return Bytecode;
 }
 
 void Execution::ExecuteBytecode(lua_State* L, const std::string& Bytecode)

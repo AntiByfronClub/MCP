@@ -32,28 +32,10 @@
 #include "utils/utils.hpp"
 
 #include <chrono>
-#include <cmath>
 #include <lmem.h>
 
 #include <chrono>
 #include <cmath>
-
-namespace
-{
-struct ScopedPerfTimer
-{
-    const char* label;
-    std::chrono::steady_clock::time_point start;
-    explicit ScopedPerfTimer(const char* name) : label(name), start(std::chrono::steady_clock::now()) {}
-    ~ScopedPerfTimer()
-    {
-        const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-        if (ms >= 80)
-            LOGF("Perf", "%s took %lldms", label, static_cast<long long>(ms));
-    }
-};
-} // namespace
 
 namespace
 {

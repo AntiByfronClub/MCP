@@ -11,6 +11,7 @@
 
 namespace Execution
 {
+bool TryGetCachedBytecode(const std::string& Source, std::string& OutBytecode);
 std::string CompileScript(std::string Source);
 void ExecuteBytecode(lua_State* L, const std::string& Bytecode);
 void ExecuteScript(lua_State* L, std::string Script);

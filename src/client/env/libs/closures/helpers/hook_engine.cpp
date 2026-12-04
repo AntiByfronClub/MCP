@@ -1332,6 +1332,10 @@ int loadstring(lua_State* L)
 
     LOGF("Loadstring", "Compiling %zu bytes", sourceLen);
 
+    std::string CachedBytecode;
+    if (Execution::TryGetCachedBytecode(Source, CachedBytecode))
+        return FinishLoadstring(L, CachedBytecode, ChunkName.c_str());
+
     if (sourceLen >= 16384 && lua_isyieldable(L))
     {
         return Yielding::YieldExecution(

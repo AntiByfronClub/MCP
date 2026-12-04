@@ -3,8 +3,55 @@
 #include "client/env/libs/http/helpers/gzip.hpp"
 
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
+
+namespace
+{
+std::mutex g_HttpPoolMutex;
+std::unordered_map<std::string, std::vector<std::unique_ptr<httplib::Client>>> g_HttpClientPool;
+constexpr size_t kMaxPooledClientsPerHost = 4;
+
+std::unique_ptr<httplib::Client> AcquireHttpClient(const std::string& scheme_host, bool isHttps, bool& reused)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_HttpPoolMutex);
+        auto it = g_HttpClientPool.find(scheme_host);
+        if (it != g_HttpClientPool.end() && !it->second.empty())
+        {
+            auto cli = std::move(it->second.back());
+            it->second.pop_back();
+            reused = true;
+            return cli;
+        }
+    }
+
+    reused = false;
+    auto cli = std::make_unique<httplib::Client>(scheme_host);
+    cli->set_address_family(AF_INET);
+    cli->set_keep_alive(true);
+    cli->set_follow_location(true);
+    cli->set_connection_timeout(5, 0);
+    cli->set_read_timeout(15, 0);
+    cli->set_write_timeout(15, 0);
+    cli->set_decompress(false);
+    if (isHttps)
+        cli->enable_server_certificate_verification(false);
+    return cli;
+}
+
+void ReleaseHttpClient(const std::string& scheme_host, std::unique_ptr<httplib::Client> cli)
+{
+    if (!cli || !cli->is_socket_open())
+        return;
+    std::lock_guard<std::mutex> lock(g_HttpPoolMutex);
+    auto& bucket = g_HttpClientPool[scheme_host];
+    if (bucket.size() < kMaxPooledClientsPerHost)
+        bucket.push_back(std::move(cli));
+}
+} // namespace
 
 // static data member declared in http.hpp has to live in exactly one TU,
 // otherwise every reference from register_lib dangles at link time
@@ -151,48 +198,54 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
     const auto startTime = std::chrono::steady_clock::now();
     try
     {
-        httplib::Client cli(scheme_host);
-        cli.set_address_family(AF_INET);
-        cli.set_follow_location(true);
-        cli.set_connection_timeout(5, 0);
-        cli.set_read_timeout(15, 0);
-        cli.set_write_timeout(15, 0);
-        // httplib is built without zlib, so leaving its decompressor on makes a
-        // gzip response fail during the read ("Failed to read connection").
-        // Read the body verbatim and let gzip.cpp decode it below.
-        cli.set_decompress(false);
-
-        if (p.scheme == ("https"))
-            cli.enable_server_certificate_verification(false);
-
-        httplib::Result res;
-
-        switch (method)
+        httplib::Headers reqHeaders = headers;
+        bool hasAcceptEncoding = false;
+        for (const auto& h : reqHeaders)
         {
-        case H_GET:
-            res = cli.Get(p.path, headers);
-            break;
-        case H_HEAD:
-            res = cli.Head(p.path, headers);
-            break;
-        case H_POST:
-            res = cli.Post(p.path, headers, body, ct.c_str());
-            break;
-        case H_PUT:
-            res = cli.Put(p.path, headers, body, ct.c_str());
-            break;
-        case H_DELETE:
-            res = cli.Delete(p.path, headers, body, ct.c_str());
-            break;
-        case H_OPTIONS:
-            res = cli.Options(p.path, headers);
-            break;
-        case H_PATCH:
-            res = cli.Patch(p.path, headers, body, ct.c_str());
-            break;
-        default:
-            result.error = ("invalid request method");
-            return result;
+            if (_stricmp(h.first.c_str(), "Accept-Encoding") == 0)
+            {
+                hasAcceptEncoding = true;
+                break;
+            }
+        }
+        if (!hasAcceptEncoding)
+            reqHeaders.insert({"Accept-Encoding", "gzip"});
+
+        const bool isHttps = (p.scheme == ("https"));
+        auto sendOnce = [&](httplib::Client& cli) -> httplib::Result
+        {
+            switch (method)
+            {
+            case H_GET:
+                return cli.Get(p.path, reqHeaders);
+            case H_HEAD:
+                return cli.Head(p.path, reqHeaders);
+            case H_POST:
+                return cli.Post(p.path, reqHeaders, body, ct.c_str());
+            case H_PUT:
+                return cli.Put(p.path, reqHeaders, body, ct.c_str());
+            case H_DELETE:
+                return cli.Delete(p.path, reqHeaders, body, ct.c_str());
+            case H_OPTIONS:
+                return cli.Options(p.path, reqHeaders);
+            case H_PATCH:
+                return cli.Patch(p.path, reqHeaders, body, ct.c_str());
+            default:
+                return httplib::Result{};
+            }
+        };
+
+        bool reused = false;
+        auto cli = AcquireHttpClient(scheme_host, isHttps, reused);
+        httplib::Result res = sendOnce(*cli);
+
+        // If a pooled keep-alive socket was closed by the remote server, retry once on a fresh connection.
+        if (!res && reused)
+        {
+            cli.reset();
+            bool freshReused = false;
+            cli = AcquireHttpClient(scheme_host, isHttps, freshReused);
+            res = sendOnce(*cli);
         }
 
         if (!res)
@@ -205,6 +258,8 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
         result.status_code = res->status;
         result.body = res->body;
         result.headers = res->headers;
+
+        ReleaseHttpClient(scheme_host, std::move(cli));
 
         // Servers may gzip the body; decode it so scripts see plain text.
         const bool gzipEncoded = res->get_header_value("Content-Encoding") == "gzip";
