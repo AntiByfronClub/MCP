@@ -298,7 +298,6 @@ int setthreadidentity(lua_State* L)
     {
         caps = MaxCapabilities;
     }
-    LOGF("Identity", "setthreadidentity(%d) thread=%p caps=0x%llx", identity, L, static_cast<unsigned long long>(caps));
     L->userdata->Identity = identity;
     L->userdata->Capabilities = caps;
 

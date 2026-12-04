@@ -20,17 +20,19 @@ static void SehInvoke(const std::function<void()>& fn)
 
 void Yielding::RunYield()
 {
-    std::function<void()> YieldingRequest;
+    std::queue<std::function<void()>> batch;
     {
         std::lock_guard<std::mutex> lock(Shared::YieldQueueMutex);
         if (Shared::YieldQueue.empty())
             return;
-
-        YieldingRequest = Shared::YieldQueue.front();
-        Shared::YieldQueue.pop();
+        batch.swap(Shared::YieldQueue);
     }
 
-    SehInvoke(YieldingRequest);
+    while (!batch.empty())
+    {
+        SehInvoke(batch.front());
+        batch.pop();
+    }
 }
 
 int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& YieldingClosure)
@@ -44,13 +46,11 @@ int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& Yield
     lua_pushthread(L);
     int YieldedThreadRef = lua_ref(L, -1);
     lua_pop(L, 1);
-    LOGF("Yielding", "Suspending thread=%p ref=%d", L, YieldedThreadRef);
 
     std::thread(
         [=]
         {
             Yielded ResumeFunction = YieldingClosure();
-            LOGF("Yielding", "Worker completed for thread=%p", L);
             if (Generation != Shared::StateGeneration.load())
                 return;
 
@@ -67,7 +67,6 @@ int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& Yield
                         RBX::LiveThreadRef* YieldingLuaThread = &YieldingLuaThreadObject;
 
                         RBX::debugger_result_t YieldState{};
-                        LOGF("Yielding", "Resuming thread=%p context=%p", L, reinterpret_cast<void*>(ScriptContext));
 
                         // The resume callback must never escape: ScriptContextResume has to be
                         // reached or the yielding thread stays suspended forever and whatever
@@ -86,10 +85,8 @@ int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& Yield
                             Results = 1;
                         }
 
-                        const int Status =
-                            Roblox::ScriptContextResume(ScriptContext + Offsets::ExtraSpace::ScriptContextToResume,
-                                                        &YieldState, &YieldingLuaThread, Results, false, nullptr);
-                        LOGF("Yielding", "Resume returned %d; result=%d", Status, YieldState.result);
+                        Roblox::ScriptContextResume(ScriptContext + Offsets::ExtraSpace::ScriptContextToResume,
+                                                    &YieldState, &YieldingLuaThread, Results, false, nullptr);
 
                         lua_unref(L, YieldedThreadRef);
                     });

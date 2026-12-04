@@ -286,7 +286,8 @@ void Log_Level(LogLevel level, const char* source, const char* fmt, ...)
     char full[2400]{};
     const int len = snprintf(full, sizeof(full), "[%s] [TID:%04lu] [%s] [%s] %s\n", ts, tid, lvl, src, msg);
 
-    OutputDebugStringA(full);
+    if (IsDebuggerPresent())
+        OutputDebugStringA(full);
     log_mgr.add_log(full, LogLevelColor(level));
     LogFile::Write(full, len);
 }

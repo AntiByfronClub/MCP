@@ -679,6 +679,48 @@ __forceinline int getscripts(lua_State* L)
     return 1;
 }
 
+void PushGCObjectsOfType(lua_State* L, int targetType, int reserveHint)
+{
+    lua_rawcheckstack(L, 4);
+    luaC_threadbarrier(L);
+
+    lua_createtable(L, reserveHint, 0);
+    lua_newtable(L);
+    lua_pushstring(L, ("kvs"));
+    lua_setfield(L, -2, ("__mode"));
+    lua_setmetatable(L, -2);
+
+    struct GCOTypeContext
+    {
+        lua_State* luaThread;
+        int targetType;
+        int itemsFound;
+    } ctx{L, targetType, 0};
+
+    const auto oldGCThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+
+    luaM_visitgco(L, &ctx,
+                  [](void* rawCtx, lua_Page*, GCObject* gcObj) -> bool
+                  {
+                      auto* c = static_cast<GCOTypeContext*>(rawCtx);
+                      lua_State* t = c->luaThread;
+                      if (isdead(t->global, gcObj))
+                          return false;
+                      if (gcObj->gch.tt == c->targetType)
+                      {
+                          lua_rawcheckstack(t, 2);
+                          t->top->value.gc = gcObj;
+                          t->top->tt = c->targetType;
+                          incr_top(t);
+                          lua_rawseti(t, -2, ++c->itemsFound);
+                      }
+                      return false;
+                  });
+
+    L->global->GCthreshold = oldGCThreshold;
+}
+
 void PushGCObjects(lua_State* L, bool includeTables)
 {
     lua_rawcheckstack(L, 4);
@@ -2043,343 +2085,336 @@ inline int filtergc(lua_State* L)
     const int matchesIndex = lua_gettop(L);
     int matchCount = 0;
 
+    const bool hasOptions = lua_istable(L, filterOptions);
+
     if (strcmp(filterType, "table") == 0)
     {
-        PushGCObjects(L, true);
+        int keysIdx = 0, valuesIdx = 0, kvpIdx = 0, metaIdx = 0, keyTypesIdx = 0;
+        if (hasOptions)
+        {
+            auto fetchOpt = [&](const char* name) -> int
+            {
+                lua_getfield(L, filterOptions, name);
+                if (!lua_isnil(L, -1))
+                    return lua_gettop(L);
+                lua_pop(L, 1);
+                return 0;
+            };
+            keysIdx = fetchOpt("Keys");
+            valuesIdx = fetchOpt("Values");
+            kvpIdx = fetchOpt("KeyValuePairs");
+            metaIdx = fetchOpt("Metatable");
+            keyTypesIdx = fetchOpt("KeyTypes");
+        }
+
+        PushGCObjectsOfType(L, LUA_TTABLE, 4096);
         const int gcTable = lua_gettop(L);
 
         lua_pushnil(L);
         while (lua_next(L, gcTable) != 0)
         {
-            if (lua_istable(L, -1))
+            bool passed = true;
+            const int currentTable = lua_gettop(L);
+
+            if (passed && keysIdx)
+                passed = FilterGCUtils::tableHasKeys(L, currentTable, keysIdx);
+            if (passed && valuesIdx)
+                passed = FilterGCUtils::tableHasValues(L, currentTable, valuesIdx);
+            if (passed && kvpIdx)
+                passed = FilterGCUtils::tableHasKeyValuePairs(L, currentTable, kvpIdx);
+            if (passed && metaIdx)
+                passed = FilterGCUtils::tableHasMetatable(L, currentTable, metaIdx);
+            if (passed && keyTypesIdx)
+                passed = FilterGCUtils::tableHasKeyTypes(L, currentTable, keyTypesIdx);
+
+            if (passed)
             {
-                bool passed = true;
-                const int currentTable = lua_gettop(L);
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Keys");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::tableHasKeys(L, currentTable, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Values");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::tableHasValues(L, currentTable, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "KeyValuePairs");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::tableHasKeyValuePairs(L, currentTable, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Metatable");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::tableHasMetatable(L, currentTable, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "KeyTypes");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::tableHasKeyTypes(L, currentTable, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed)
-                {
-                    if (returnOne)
-                        return 1;
-
-                    lua_pushvalue(L, currentTable);
-                    lua_rawseti(L, matchesIndex, ++matchCount);
-                }
+                if (returnOne)
+                    return 1;
+                lua_pushvalue(L, currentTable);
+                lua_rawseti(L, matchesIndex, ++matchCount);
             }
 
             lua_pop(L, 1);
         }
 
-        lua_pop(L, 1);
+        lua_settop(L, matchesIndex);
     }
     else if (strcmp(filterType, "function") == 0)
     {
         bool ignoreExecutor = true;
-        if (lua_istable(L, filterOptions))
+        bool hasIsCClosure = false, wantCClosure = false;
+        const char* requiredName = nullptr;
+        bool hasProtoCount = false;
+        int wantProtoCount = 0;
+        bool hasParamCount = false;
+        int wantParamCount = 0;
+        bool hasIsVariadic = false, wantVariadic = false;
+        int scriptIdx = 0, constantsIdx = 0, upvaluesIdx = 0;
+        const char* requiredHash = nullptr;
+        bool hasHash = false;
+
+        if (hasOptions)
         {
             lua_getfield(L, filterOptions, "IgnoreExecutor");
             if (!lua_isnil(L, -1))
-                ignoreExecutor = lua_toboolean(L, -1);
+                ignoreExecutor = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "IsCClosure");
+            if (!lua_isnil(L, -1))
+            {
+                hasIsCClosure = true;
+                wantCClosure = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "ProtoCount");
+            if (lua_isnumber(L, -1))
+            {
+                hasProtoCount = true;
+                wantProtoCount = static_cast<int>(lua_tointeger(L, -1));
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "ParameterCount");
+            if (lua_isnumber(L, -1))
+            {
+                hasParamCount = true;
+                wantParamCount = static_cast<int>(lua_tointeger(L, -1));
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "IsVariadic");
+            if (!lua_isnil(L, -1))
+            {
+                hasIsVariadic = true;
+                wantVariadic = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+
+            // Keep string/table options pinned on stack until after the loop.
+            lua_getfield(L, filterOptions, "Name");
+            if (!lua_isnil(L, -1))
+                requiredName = lua_tostring(L, -1);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Hash");
+            if (!lua_isnil(L, -1))
+            {
+                hasHash = true;
+                requiredHash = lua_tostring(L, -1);
+            }
+            else
+            {
+                lua_pop(L, 1);
+            }
+
+            lua_getfield(L, filterOptions, "Script");
+            if (!lua_isnil(L, -1))
+                scriptIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Constants");
+            if (!lua_isnil(L, -1))
+                constantsIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Upvalues");
+            if (!lua_isnil(L, -1))
+                upvaluesIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
         }
 
-        PushGCObjects(L, false);
+        const bool requiresLClosure = hasHash || constantsIdx != 0 || upvaluesIdx != 0;
+
+        PushGCObjectsOfType(L, LUA_TFUNCTION, 4096);
         const int gcTable = lua_gettop(L);
 
         lua_pushnil(L);
         while (lua_next(L, gcTable) != 0)
         {
-            if (lua_isfunction(L, -1))
+            const int currentFunc = lua_gettop(L);
+            Closure* currentClosure = clvalue(luaA_toobject(L, currentFunc));
+            const bool isCClosure = currentClosure->isC != 0;
+            bool passed = true;
+
+            if (hasIsCClosure && isCClosure != wantCClosure)
+                passed = false;
+            else if (isCClosure && requiresLClosure)
+                passed = false;
+            else if (ignoreExecutor && Closures::IsExecutorClosure(currentClosure))
+                passed = false;
+
+            if (passed && !isCClosure && currentClosure->l.p)
             {
-                bool passed = true;
-                const int currentFunc = lua_gettop(L);
-                const bool isCClosure = lua_iscfunction(L, currentFunc);
-                Closure* currentClosure = clvalue(luaA_toobject(L, currentFunc));
+                Proto* p = currentClosure->l.p;
+                if (hasProtoCount && p->sizep != wantProtoCount)
+                    passed = false;
+                else if (hasParamCount && p->numparams != wantParamCount)
+                    passed = false;
+                else if (hasIsVariadic && (p->is_vararg != 0) != wantVariadic)
+                    passed = false;
+            }
 
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "IsCClosure");
-                    if (!lua_isnil(L, -1))
-                        passed = lua_toboolean(L, -1) == isCClosure;
-                    lua_pop(L, 1);
-                }
+            if (passed && requiredName)
+            {
+                const std::string funcName = FilterGCUtils::getFunctionName(L, currentFunc);
+                passed = funcName.find(requiredName) != std::string::npos;
+            }
 
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Name");
-                    if (!lua_isnil(L, -1))
-                    {
-                        const char* requiredName = lua_tostring(L, -1);
-                        const std::string funcName = FilterGCUtils::getFunctionName(L, currentFunc);
-                        passed = requiredName && funcName.find(requiredName) != std::string::npos;
-                    }
-                    lua_pop(L, 1);
-                }
+            if (passed && scriptIdx)
+            {
+                lua_getfenv(L, currentFunc);
+                lua_getfield(L, -1, ("script"));
+                passed = FilterGCUtils::lua_equal_tuff(L, -1, scriptIdx);
+                lua_pop(L, 2);
+            }
 
-                if (passed && !isCClosure && lua_istable(L, filterOptions) && currentClosure && currentClosure->l.p)
-                {
-                    lua_getfield(L, filterOptions, "ProtoCount");
-                    if (lua_isnumber(L, -1))
-                        passed = currentClosure->l.p->sizep == static_cast<int>(lua_tointeger(L, -1));
-                    lua_pop(L, 1);
-                }
+            if (passed && hasHash)
+            {
+                Proto* proto = currentClosure->l.p;
+                const std::vector<unsigned char> protoBytes = Crypt::getProtoBytes(proto);
+                const std::string hash =
+                    shatobyfron(std::string(reinterpret_cast<const char*>(protoBytes.data()), protoBytes.size()));
+                passed = requiredHash && hash == requiredHash;
+            }
 
-                if (passed && !isCClosure && lua_istable(L, filterOptions) && currentClosure && currentClosure->l.p)
-                {
-                    lua_getfield(L, filterOptions, "ParameterCount");
-                    if (lua_isnumber(L, -1))
-                        passed = currentClosure->l.p->numparams == static_cast<int>(lua_tointeger(L, -1));
-                    lua_pop(L, 1);
-                }
+            if (passed && constantsIdx)
+                passed = FilterGCUtils::functionHasConstants(L, currentFunc, constantsIdx);
 
-                if (passed && !isCClosure && lua_istable(L, filterOptions) && currentClosure && currentClosure->l.p)
-                {
-                    lua_getfield(L, filterOptions, "IsVariadic");
-                    if (!lua_isnil(L, -1))
-                        passed = (currentClosure->l.p->is_vararg != 0) == lua_toboolean(L, -1);
-                    lua_pop(L, 1);
-                }
+            if (passed && upvaluesIdx)
+                passed = FilterGCUtils::functionHasUpvalues(L, currentFunc, upvaluesIdx);
 
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Script");
-                    if (!lua_isnil(L, -1))
-                    {
-                        lua_getfenv(L, currentFunc);
-                        lua_getfield(L, -1, ("script"));
-                        passed = FilterGCUtils::lua_equal_tuff(L, -1, -3);
-                        lua_pop(L, 2);
-                    }
-                    lua_pop(L, 1);
-                }
-
-                if (passed && ignoreExecutor)
-                {
-                    if (Closures::IsExecutorClosure(currentClosure))
-                        passed = false;
-                }
-
-                if (isCClosure && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Hash");
-                    const bool hasHash = !lua_isnil(L, -1);
-                    lua_pop(L, 1);
-
-                    lua_getfield(L, filterOptions, "Constants");
-                    const bool hasConstants = !lua_isnil(L, -1);
-                    lua_pop(L, 1);
-
-                    lua_getfield(L, filterOptions, "Upvalues");
-                    const bool hasUpvalues = !lua_isnil(L, -1);
-                    lua_pop(L, 1);
-
-                    if (hasHash || hasConstants || hasUpvalues)
-                        passed = false;
-                }
-
-                if (passed && !isCClosure && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Hash");
-                    if (!lua_isnil(L, -1))
-                    {
-                        const char* requiredHash = lua_tostring(L, -1);
-                        Closure* closure = clvalue(luaA_toobject(L, currentFunc));
-
-                        if (closure->isC)
-                        {
-                            passed = false;
-                        }
-                        else
-                        {
-                            Proto* proto = closure->l.p;
-                            const std::vector<unsigned char> protoBytes = Crypt::getProtoBytes(proto);
-                            const std::string hash = shatobyfron(
-                                std::string(reinterpret_cast<const char*>(protoBytes.data()), protoBytes.size()));
-
-                            passed = requiredHash && hash == requiredHash;
-                        }
-                    }
-                    lua_pop(L, 1);
-                }
-
-                if (passed && !isCClosure && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Constants");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::functionHasConstants(L, currentFunc, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed && !isCClosure && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Upvalues");
-                    if (!lua_isnil(L, -1))
-                        passed = FilterGCUtils::functionHasUpvalues(L, currentFunc, lua_gettop(L));
-                    lua_pop(L, 1);
-                }
-
-                if (passed)
-                {
-                    if (returnOne)
-                        return 1;
-
-                    lua_pushvalue(L, currentFunc);
-                    lua_rawseti(L, matchesIndex, ++matchCount);
-                }
+            if (passed)
+            {
+                if (returnOne)
+                    return 1;
+                lua_pushvalue(L, currentFunc);
+                lua_rawseti(L, matchesIndex, ++matchCount);
             }
 
             lua_pop(L, 1);
         }
 
-        lua_pop(L, 1);
+        lua_settop(L, matchesIndex);
     }
     else if (strcmp(filterType, "thread") == 0)
     {
         bool ignoreExecutor = true;
-        if (lua_istable(L, filterOptions))
+        if (hasOptions)
         {
             lua_getfield(L, filterOptions, "IgnoreExecutor");
             if (!lua_isnil(L, -1))
-                ignoreExecutor = lua_toboolean(L, -1);
+                ignoreExecutor = lua_toboolean(L, -1) != 0;
             lua_pop(L, 1);
         }
 
-        PushGCObjects(L, false);
+        PushGCObjectsOfType(L, LUA_TTHREAD, 256);
         const int gcTable = lua_gettop(L);
         lua_pushnil(L);
         while (lua_next(L, gcTable) != 0)
         {
-            if (lua_isthread(L, -1))
+            const bool passed = !(ignoreExecutor && FilterGCUtils::isExecutorThreadValue(L, lua_gettop(L)));
+            if (passed)
             {
-                const bool passed = !(ignoreExecutor && FilterGCUtils::isExecutorThreadValue(L, lua_gettop(L)));
-                if (passed)
-                {
-                    if (returnOne)
-                        return 1;
-                    lua_pushvalue(L, -1);
-                    lua_rawseti(L, matchesIndex, ++matchCount);
-                }
+                if (returnOne)
+                    return 1;
+                lua_pushvalue(L, -1);
+                lua_rawseti(L, matchesIndex, ++matchCount);
             }
             lua_pop(L, 1);
         }
-        lua_pop(L, 1);
+        lua_settop(L, matchesIndex);
     }
     else if (strcmp(filterType, "userdata") == 0)
     {
-        PushGCObjects(L, false);
+        const char* wantTypeof = nullptr;
+        bool hasMetaOpt = false, wantMeta = false;
+        int metaKeysIdx = 0;
+
+        if (hasOptions)
+        {
+            lua_getfield(L, filterOptions, "HasMetatable");
+            if (!lua_isnil(L, -1))
+            {
+                hasMetaOpt = true;
+                wantMeta = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Typeof");
+            if (lua_isstring(L, -1))
+                wantTypeof = lua_tostring(L, -1);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "MetatableKeys");
+            if (lua_istable(L, -1))
+                metaKeysIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
+        }
+
+        PushGCObjectsOfType(L, LUA_TUSERDATA, 2048);
         const int gcTable = lua_gettop(L);
         lua_pushnil(L);
         while (lua_next(L, gcTable) != 0)
         {
-            if (lua_type(L, -1) == LUA_TUSERDATA)
+            bool passed = true;
+            const int currentUd = lua_gettop(L);
+
+            if (wantTypeof)
+                passed = strcmp(wantTypeof, luaL_typename(L, currentUd)) == 0;
+
+            if (passed && hasMetaOpt)
             {
-                bool passed = true;
-                const int currentUd = lua_gettop(L);
-
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "Typeof");
-                    if (lua_isstring(L, -1))
-                        passed = strcmp(lua_tostring(L, -1), luaL_typename(L, currentUd)) == 0;
+                const bool has = lua_getmetatable(L, currentUd) != 0;
+                if (has)
                     lua_pop(L, 1);
-                }
+                passed = has == wantMeta;
+            }
 
-                if (passed && lua_istable(L, filterOptions))
+            if (passed && metaKeysIdx)
+            {
+                if (!lua_getmetatable(L, currentUd))
                 {
-                    lua_getfield(L, filterOptions, "HasMetatable");
-                    if (!lua_isnil(L, -1))
+                    passed = false;
+                }
+                else
+                {
+                    const int mtIdx = lua_gettop(L);
+                    lua_pushnil(L);
+                    while (lua_next(L, metaKeysIdx) != 0)
                     {
-                        const bool wanted = lua_toboolean(L, -1);
-                        const bool has = lua_getmetatable(L, currentUd) != 0;
-                        if (has)
+                        if (passed)
+                        {
+                            lua_pushvalue(L, -1);
+                            lua_rawget(L, mtIdx);
+                            if (lua_isnil(L, -1))
+                                passed = false;
                             lua_pop(L, 1);
-                        passed = has == wanted;
+                        }
+                        lua_pop(L, 1);
                     }
                     lua_pop(L, 1);
                 }
+            }
 
-                if (passed && lua_istable(L, filterOptions))
-                {
-                    lua_getfield(L, filterOptions, "MetatableKeys");
-                    if (lua_istable(L, -1))
-                    {
-                        const int keysIdx = lua_gettop(L);
-                        if (!lua_getmetatable(L, currentUd))
-                        {
-                            passed = false;
-                        }
-                        else
-                        {
-                            const int mtIdx = lua_gettop(L);
-                            lua_pushnil(L);
-                            while (lua_next(L, keysIdx) != 0)
-                            {
-                                if (passed)
-                                {
-                                    lua_pushvalue(L, -1);
-                                    lua_rawget(L, mtIdx);
-                                    if (lua_isnil(L, -1))
-                                        passed = false;
-                                    lua_pop(L, 1);
-                                }
-                                lua_pop(L, 1);
-                            }
-                            lua_pop(L, 1);
-                        }
-                    }
-                    lua_pop(L, 1);
-                }
-
-                if (passed)
-                {
-                    if (returnOne)
-                        return 1;
-                    lua_pushvalue(L, currentUd);
-                    lua_rawseti(L, matchesIndex, ++matchCount);
-                }
+            if (passed)
+            {
+                if (returnOne)
+                    return 1;
+                lua_pushvalue(L, currentUd);
+                lua_rawseti(L, matchesIndex, ++matchCount);
             }
             lua_pop(L, 1);
         }
-        lua_pop(L, 1);
+        lua_settop(L, matchesIndex);
     }
     else
     {
