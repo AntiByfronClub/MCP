@@ -1911,68 +1911,64 @@ inline std::string getFunctionName(lua_State* L, int funcIndex)
     return result;
 }
 
+inline bool tvalue_equal_fast(lua_State* L, const TValue* a, const TValue* b)
+{
+    if (ttype(a) != ttype(b))
+        return false;
+    switch (ttype(a))
+    {
+    case LUA_TNIL:
+        return true;
+    case LUA_TBOOLEAN:
+        return bvalue(a) == bvalue(b);
+    case LUA_TNUMBER:
+        return nvalue(a) == nvalue(b);
+    case LUA_TSTRING:
+        return tsvalue(a) == tsvalue(b);
+    case LUA_TLIGHTUSERDATA:
+        return pvalue(a) == pvalue(b);
+    case LUA_TVECTOR:
+        return vvalue(a)[0] == vvalue(b)[0] && vvalue(a)[1] == vvalue(b)[1] && vvalue(a)[2] == vvalue(b)[2];
+    default:
+        return gcvalue(a) == gcvalue(b);
+    }
+}
+
 inline bool functionHasConstants(lua_State* L, int funcIndex, int constantsIndex)
 {
     if (!lua_istable(L, constantsIndex))
         return true;
 
-    if (lua_iscfunction(L, funcIndex))
+    const TValue* fnObj = luaA_toobject(L, funcIndex);
+    if (!fnObj || !ttisfunction(fnObj))
+        return false;
+    Closure* cl = clvalue(fnObj);
+    if (!cl || cl->isC || !cl->l.p)
         return false;
 
-    funcIndex = lua_absindex(L, funcIndex);
+    Proto* p = cl->l.p;
     constantsIndex = lua_absindex(L, constantsIndex);
-
-    lua_getglobal(L, "debug");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 1);
-        return false;
-    }
-
-    lua_getfield(L, -1, "getconstants");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 2);
-        return false;
-    }
-
-    lua_pushvalue(L, funcIndex);
-    if (lua_pcall(L, 1, 1, 0) != 0)
-    {
-        lua_pop(L, 2);
-        return false;
-    }
-
-    const int actualConstants = lua_gettop(L);
 
     lua_pushnil(L);
     while (lua_next(L, constantsIndex) != 0)
     {
+        const TValue* wanted = luaA_toobject(L, -1);
         bool found = false;
-
-        lua_pushnil(L);
-        while (lua_next(L, actualConstants) != 0)
+        for (int i = 0; i < p->sizek; ++i)
         {
-            if (lua_equal_tuff(L, -1, -3))
+            if (tvalue_equal_fast(L, &p->k[i], wanted))
             {
                 found = true;
-                lua_pop(L, 2);
                 break;
             }
-
-            lua_pop(L, 1);
         }
-
         lua_pop(L, 1);
         if (!found)
         {
-            // value, key, result table — caller pops the option field
-            lua_pop(L, 3);
+            lua_pop(L, 1); // pop key
             return false;
         }
     }
-
-    lua_pop(L, 2);
     return true;
 }
 
@@ -1981,60 +1977,38 @@ inline bool functionHasUpvalues(lua_State* L, int funcIndex, int upvaluesIndex)
     if (!lua_istable(L, upvaluesIndex))
         return true;
 
-    funcIndex = lua_absindex(L, funcIndex);
+    const TValue* fnObj = luaA_toobject(L, funcIndex);
+    if (!fnObj || !ttisfunction(fnObj))
+        return false;
+    Closure* cl = clvalue(fnObj);
+    if (!cl || cl->isC)
+        return false;
+
     upvaluesIndex = lua_absindex(L, upvaluesIndex);
-
-    lua_getglobal(L, "debug");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 1);
-        return false;
-    }
-
-    lua_getfield(L, -1, "getupvalues");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 2);
-        return false;
-    }
-
-    lua_pushvalue(L, funcIndex);
-    if (lua_pcall(L, 1, 1, 0) != 0)
-    {
-        lua_pop(L, 2);
-        return false;
-    }
-
-    const int actualUpvalues = lua_gettop(L);
 
     lua_pushnil(L);
     while (lua_next(L, upvaluesIndex) != 0)
     {
+        const TValue* wanted = luaA_toobject(L, -1);
         bool found = false;
-
-        lua_pushnil(L);
-        while (lua_next(L, actualUpvalues) != 0)
+        for (int i = 0; i < cl->nupvalues; ++i)
         {
-            if (lua_equal_tuff(L, -1, -3))
+            const TValue* uv = &cl->l.uprefs[i];
+            if (ttisupval(uv))
+                uv = upvalue(uv)->v;
+            if (tvalue_equal_fast(L, uv, wanted))
             {
                 found = true;
-                lua_pop(L, 2);
                 break;
             }
-
-            lua_pop(L, 1);
         }
-
         lua_pop(L, 1);
         if (!found)
         {
-            // value, key, result table — caller pops the option field
-            lua_pop(L, 3);
+            lua_pop(L, 1); // pop key
             return false;
         }
     }
-
-    lua_pop(L, 2);
     return true;
 }
 } // namespace FilterGCUtils

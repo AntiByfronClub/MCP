@@ -21,67 +21,71 @@ bool module::core::environment::c_http::is_url_blocked(const std::string& url)
 
 std::string module::core::environment::c_http::get_hwid()
 {
-    HW_PROFILE_INFO hw_info{};
-    std::string clean;
-
-    if (GetCurrentHwProfile(&hw_info))
+    static const std::string cached = []() -> std::string
     {
-        std::wstring w_guid(hw_info.szHwProfileGuid);
-        std::string guid(w_guid.begin(), w_guid.end());
-        for (char c : guid)
+        HW_PROFILE_INFO hw_info{};
+        std::string clean;
+
+        if (GetCurrentHwProfile(&hw_info))
         {
-            if (c != '{' && c != '}' && c != '-')
-                clean += c;
+            std::wstring w_guid(hw_info.szHwProfileGuid);
+            std::string guid(w_guid.begin(), w_guid.end());
+            for (char c : guid)
+            {
+                if (c != '{' && c != '}' && c != '-')
+                    clean += c;
+            }
         }
-    }
 
-    if (clean.empty())
-        clean = ("fallback");
+        if (clean.empty())
+            clean = ("fallback");
 
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
 
-    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
-        return clean;
+        if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
+            return clean;
 
-    DWORD hash_length = 0;
-    DWORD obj_length = 0;
-    DWORD bytes_done = 0;
+        DWORD hash_length = 0;
+        DWORD obj_length = 0;
+        DWORD bytes_done = 0;
 
-    BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length),
-                      &bytes_done, 0);
-    BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_length), sizeof(obj_length),
-                      &bytes_done, 0);
+        BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length),
+                          &bytes_done, 0);
+        BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_length), sizeof(obj_length),
+                          &bytes_done, 0);
 
-    std::vector<uint8_t> hash_obj(obj_length);
-    std::vector<uint8_t> digest(hash_length);
+        std::vector<uint8_t> hash_obj(obj_length);
+        std::vector<uint8_t> digest(hash_length);
 
-    if (!BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, hash_obj.data(), obj_length, nullptr, 0, 0)))
-    {
+        if (!BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, hash_obj.data(), obj_length, nullptr, 0, 0)))
+        {
+            BCryptCloseAlgorithmProvider(algorithm, 0);
+            return clean;
+        }
+
+        BCryptHashData(hash, reinterpret_cast<PUCHAR>(clean.data()), static_cast<ULONG>(clean.size()), 0);
+
+        char computer_name[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD name_len = sizeof(computer_name);
+        if (GetComputerNameA(computer_name, &name_len))
+            BCryptHashData(hash, reinterpret_cast<PUCHAR>(computer_name), name_len, 0);
+
+        DWORD volume_serial = 0;
+        if (GetVolumeInformationA(("C:\\"), nullptr, 0, &volume_serial, nullptr, nullptr, nullptr, 0))
+            BCryptHashData(hash, reinterpret_cast<PUCHAR>(&volume_serial), sizeof(volume_serial), 0);
+
+        BCryptFinishHash(hash, digest.data(), hash_length, 0);
+        BCryptDestroyHash(hash);
         BCryptCloseAlgorithmProvider(algorithm, 0);
-        return clean;
-    }
 
-    BCryptHashData(hash, reinterpret_cast<PUCHAR>(clean.data()), static_cast<ULONG>(clean.size()), 0);
+        std::string result(hash_length * 2, '\0');
+        for (size_t i = 0; i < hash_length; i++)
+            std::snprintf(&result[i * 2], 3, ("%02x"), digest[i]);
 
-    char computer_name[MAX_COMPUTERNAME_LENGTH + 1]{};
-    DWORD name_len = sizeof(computer_name);
-    if (GetComputerNameA(computer_name, &name_len))
-        BCryptHashData(hash, reinterpret_cast<PUCHAR>(computer_name), name_len, 0);
-
-    DWORD volume_serial = 0;
-    if (GetVolumeInformationA(("C:\\"), nullptr, 0, &volume_serial, nullptr, nullptr, nullptr, 0))
-        BCryptHashData(hash, reinterpret_cast<PUCHAR>(&volume_serial), sizeof(volume_serial), 0);
-
-    BCryptFinishHash(hash, digest.data(), hash_length, 0);
-    BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-
-    std::string result(hash_length * 2, '\0');
-    for (size_t i = 0; i < hash_length; i++)
-        std::snprintf(&result[i * 2], 3, ("%02x"), digest[i]);
-
-    return result;
+        return result;
+    }();
+    return cached;
 }
 
 module::core::environment::parsed_url_t module::core::environment::c_http::parse_url(const std::string& url)
@@ -146,10 +150,12 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
     try
     {
         httplib::Client cli(scheme_host);
+        cli.set_address_family(AF_INET);
+        cli.set_keep_alive(true);
         cli.set_follow_location(true);
-        cli.set_connection_timeout(30, 0);
-        cli.set_read_timeout(30, 0);
-        cli.set_write_timeout(30, 0);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(15, 0);
+        cli.set_write_timeout(15, 0);
         // httplib is built without zlib, so leaving its decompressor on makes a
         // gzip response fail during the read ("Failed to read connection").
         // Read the body verbatim and let gzip.cpp decode it below.
