@@ -46,6 +46,7 @@ inline int RobloxPcallRef = LUA_NOREF;
 
 inline std::atomic<uint64_t> StateGeneration{0};
 inline std::vector<std::string> ExecutionRequests;
+inline std::vector<std::string> CompiledExecutionRequests;
 inline std::mutex ExecutionRequestsMutex;
 inline std::vector<std::string> TeleportQueue;
 

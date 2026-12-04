@@ -12,5 +12,6 @@
 namespace Execution
 {
 std::string CompileScript(std::string Source);
+void ExecuteBytecode(lua_State* L, const std::string& Bytecode);
 void ExecuteScript(lua_State* L, std::string Script);
 } // namespace Execution

@@ -31,6 +31,7 @@
 
 #include <chrono>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -233,19 +234,23 @@ static bool IsGameLoaded(uintptr_t Datamodel)
 // scripts cost N frames before the last one even loaded.
 static void DrainExecutionQueue(lua_State* L)
 {
-    std::vector<std::string> Pending;
+    std::vector<std::string> PendingSource;
+    std::vector<std::string> PendingBytecode;
     {
         std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
-        if (!L || Shared::ExecutionRequests.empty())
+        if (!L || (Shared::ExecutionRequests.empty() && Shared::CompiledExecutionRequests.empty()))
             return;
 
-        Pending.reserve(Shared::ExecutionRequests.size());
-        for (std::string& Script : Shared::ExecutionRequests)
-            Pending.emplace_back(std::move(Script));
-        Shared::ExecutionRequests.clear();
+        PendingSource.swap(Shared::ExecutionRequests);
+        PendingBytecode.swap(Shared::CompiledExecutionRequests);
     }
 
-    for (std::string& Script : Pending)
+    for (const std::string& Bytecode : PendingBytecode)
+    {
+        if (!Bytecode.empty())
+            Execution::ExecuteBytecode(L, Bytecode);
+    }
+    for (std::string& Script : PendingSource)
     {
         if (!Script.empty())
             Execution::ExecuteScript(L, std::move(Script));
@@ -541,10 +546,18 @@ void task_scheduler::TeleportHandler()
 
 void task_scheduler::RequestExecution(std::string Script)
 {
-    std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
-    Shared::ExecutionRequests.push_back(Script);
-    LOGF("Execution", "Queued %zu bytes; pending=%zu initialized=%d", Script.size(), Shared::ExecutionRequests.size(),
-         Shared::IsInitializedOnGame.load() ? 1 : 0);
+    if (Script.empty())
+        return;
+
+    // Compile off the game thread so large scripts never stall a render/step frame.
+    std::thread(
+        [src = std::move(Script)]() mutable
+        {
+            std::string bytecode = Execution::CompileScript(std::move(src));
+            std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
+            Shared::CompiledExecutionRequests.push_back(std::move(bytecode));
+        })
+        .detach();
 }
 
 uintptr_t task_scheduler::GetJobByTypeName(const std::string& TypeName, uintptr_t DataModel)

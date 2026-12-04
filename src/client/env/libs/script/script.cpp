@@ -522,10 +522,13 @@ int getloadedmodules(lua_State* L)
     {
         lua_State* pLua;
         int itemsFound;
-        std::unordered_map<uintptr_t, bool> map;
+        std::unordered_set<LuaTable*> seenEnvs;
+        std::unordered_set<uintptr_t> seenScripts;
         bool includeCore;
         CoreAnchors anchors;
-    } gcCtx{L, 0, {}, includeCore, anchors};
+    } gcCtx{L, 0, {}, {}, includeCore, anchors};
+    gcCtx.seenEnvs.reserve(512);
+    gcCtx.seenScripts.reserve(512);
 
     const auto oldThreshold = L->global->GCthreshold;
     L->global->GCthreshold = SIZE_MAX;
@@ -541,6 +544,12 @@ int getloadedmodules(lua_State* L)
                       if (pGcObj->gch.tt != LUA_TFUNCTION)
                           return false;
 
+                      Closure* cl = gco2cl(pGcObj);
+                      if (cl->isC || !cl->env)
+                          return false;
+                      if (!c->seenEnvs.insert(cl->env).second)
+                          return false;
+
                       cL->top->value.gc = pGcObj;
                       cL->top->tt = LUA_TFUNCTION;
                       ++cL->top;
@@ -549,27 +558,25 @@ int getloadedmodules(lua_State* L)
                       if (!lua_isnil(cL, -1))
                       {
                           lua_getfield(cL, -1, ("script"));
-                          if (!lua_isnil(cL, -1))
+                          if (lua_isuserdata(cL, -1))
                           {
                               uintptr_t script_addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(cL, -1));
-
-                              lua_getfield(cL, -1, ("ClassName"));
-                              const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
-                              const bool isModule = className && strcmp(className, ("ModuleScript")) == 0;
-                              lua_pop(cL, 1);
-
-                              const bool core = ScriptUnderCore(cL, lua_gettop(cL), c->anchors);
-                              if (isModule && (!core || c->includeCore) && c->map.emplace(script_addr, true).second)
+                              if (c->seenScripts.insert(script_addr).second)
                               {
-                                  lua_rawseti(cL, -4, ++c->itemsFound);
-                              }
-                              else
-                              {
+                                  lua_getfield(cL, -1, ("ClassName"));
+                                  const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
+                                  const bool isModule = className && strcmp(className, ("ModuleScript")) == 0;
                                   lua_pop(cL, 1);
+
+                                  if (isModule && (c->includeCore || !ScriptUnderCore(cL, lua_gettop(cL), c->anchors)))
+                                  {
+                                      lua_rawseti(cL, -4, ++c->itemsFound);
+                                      lua_pop(cL, 2);
+                                      return false;
+                                  }
                               }
                           }
-                          else
-                              lua_pop(cL, 1);
+                          lua_pop(cL, 1);
                       }
                       lua_pop(cL, 2);
                       return false;

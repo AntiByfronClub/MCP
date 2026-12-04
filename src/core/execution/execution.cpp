@@ -38,13 +38,12 @@ std::string Execution::CompileScript(std::string Source)
     return Luau::compile(Source, Options, {}, &BytecodeEncoding);
 }
 
-void Execution::ExecuteScript(lua_State* L, std::string Script)
+void Execution::ExecuteBytecode(lua_State* L, const std::string& Bytecode)
 {
-    if (!L || Script.empty())
+    if (!L || Bytecode.empty())
         return;
 
     int OriginalTop = lua_gettop(L);
-    LOGF("Execution", "Compiling %zu bytes", Script.size());
     lua_State* ExecutionThread = lua_newthread(L);
     if (!ExecutionThread)
     {
@@ -53,12 +52,9 @@ void Execution::ExecuteScript(lua_State* L, std::string Script)
         return;
     }
 
-    // Each execution gets writable locals inheriting the persistent executor
-    // environment, so script assignments do not pollute getgenv().
     luaL_sandboxthread(ExecutionThread);
     task_scheduler::SetThreadCapabilities(ExecutionThread, 8, MaxCapabilities);
 
-    std::string Bytecode = Execution::CompileScript(Script);
     int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.c_str(), Bytecode.length(), NULL);
     if (LoadStatus != LUA_OK)
     {
@@ -70,11 +66,8 @@ void Execution::ExecuteScript(lua_State* L, std::string Script)
     }
 
     Closure* Closure = clvalue(luaA_toobject(ExecutionThread, -1));
-    LOGF("Execution", "Loaded %zu byte bytecode", Bytecode.size());
     task_scheduler::SetProtoCapabilities(Closure->l.p, &MaxCapabilities);
 
-    // defer through the task scheduler so yields/waits inside the script
-    // keep working; fall back to a direct call when task.defer is missing
     lua_getglobal(ExecutionThread, "task");
     lua_getfield(ExecutionThread, -1, "defer");
     if (lua_isfunction(ExecutionThread, -1))
@@ -89,13 +82,9 @@ void Execution::ExecuteScript(lua_State* L, std::string Script)
             LOGF("Execution", "task.defer failed (%d): %s", Status, Error ? Error : "non-string error");
             lua_pop(ExecutionThread, 1);
         }
-        else
-            LOGF("Execution", "Dispatched through task.defer");
     }
     else
     {
-        // no task library in this state — run the chunk inline so the
-        // script still executes instead of silently doing nothing
         lua_pop(ExecutionThread, 2);
         int Status = lua_pcall(ExecutionThread, 0, 0, 0);
         if (Status != LUA_OK)
@@ -104,9 +93,16 @@ void Execution::ExecuteScript(lua_State* L, std::string Script)
             LOGF("Execution", "Direct execution failed (%d): %s", Status, Error ? Error : "non-string error");
             lua_pop(ExecutionThread, 1);
         }
-        else
-            LOGF("Execution", "Direct execution completed");
     }
 
     lua_settop(L, OriginalTop);
+}
+
+void Execution::ExecuteScript(lua_State* L, std::string Script)
+{
+    if (!L || Script.empty())
+        return;
+
+    std::string Bytecode = Execution::CompileScript(std::move(Script));
+    ExecuteBytecode(L, Bytecode);
 }

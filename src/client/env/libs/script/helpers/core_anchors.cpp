@@ -1,11 +1,23 @@
 #include "client/env/libs/script/helpers/core_anchors.hpp"
 
+#include "core/globals.hpp"
+
 #include <lualib.h>
 
 namespace Script
 {
 void CaptureCoreAnchors(lua_State* L, CoreAnchors& anchors)
 {
+    static uint64_t cachedGen = UINT64_MAX;
+    static CoreAnchors cached{};
+    const uint64_t gen = Shared::StateGeneration.load(std::memory_order_relaxed);
+    if (cachedGen == gen && (cached.GuiRef != LUA_NOREF || cached.PackagesRef != LUA_NOREF))
+    {
+        anchors = cached;
+        return;
+    }
+
+    cached = {};
     const int top = lua_gettop(L);
     auto capture = [&](const char* name, int& slot)
     {
@@ -18,8 +30,10 @@ void CaptureCoreAnchors(lua_State* L, CoreAnchors& anchors)
             slot = lua_ref(L, -1);
         lua_settop(L, top);
     };
-    capture(("CoreGui"), anchors.GuiRef);
-    capture(("CorePackages"), anchors.PackagesRef);
+    capture(("CoreGui"), cached.GuiRef);
+    capture(("CorePackages"), cached.PackagesRef);
+    cachedGen = gen;
+    anchors = cached;
 }
 
 void AppendCoreScripts(lua_State* L, int resultIndex, int& count)
