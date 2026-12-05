@@ -104,11 +104,23 @@ jobs:
             Copy-Item "$outDir/Tovek-LICENSE.txt" "$stageDir/Tovek-LICENSE.txt"
           }
 
+          $hashes = @()
           $dllHash = (Get-FileHash "$stageDir/Module.dll" -Algorithm SHA256).Hash.ToLower()
-          "$dllHash  Module.dll" | Out-File -FilePath "$stageDir/SHA256SUMS.txt" -Encoding ascii
+          $hashes += "$dllHash  Module.dll"
+          if (Test-Path "$stageDir/decompiler.exe") {
+            $decHash = (Get-FileHash "$stageDir/decompiler.exe" -Algorithm SHA256).Hash.ToLower()
+            $hashes += "$decHash  decompiler.exe"
+          }
+          $hashes | Out-File -FilePath "$stageDir/SHA256SUMS.txt" -Encoding ascii
 
           Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/Orion-v$ver-x64.zip" -Force
           Copy-Item "$stageDir/Module.dll" "dist/Module.dll"
+          if (Test-Path "$stageDir/decompiler.exe") {
+            Copy-Item "$stageDir/decompiler.exe" "dist/decompiler.exe"
+          }
+          if (Test-Path "$stageDir/Tovek-LICENSE.txt") {
+            Copy-Item "$stageDir/Tovek-LICENSE.txt" "dist/Tovek-LICENSE.txt"
+          }
           Copy-Item "$stageDir/SHA256SUMS.txt" "dist/SHA256SUMS.txt"
 
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
@@ -119,6 +131,8 @@ jobs:
           name: Orion-v${{ steps.version.outputs.version }}-x64
           path: |
             dist/Module.dll
+            dist/decompiler.exe
+            dist/Tovek-LICENSE.txt
             dist/Orion-v${{ steps.version.outputs.version }}-x64.zip
             dist/SHA256SUMS.txt
           retention-days: 30
@@ -133,5 +147,7 @@ jobs:
           make_latest: true
           files: |
             dist/Module.dll
+            dist/decompiler.exe
+            dist/Tovek-LICENSE.txt
             dist/Orion-v${{ steps.version.outputs.version }}-x64.zip
             dist/SHA256SUMS.txt
