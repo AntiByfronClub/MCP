@@ -1006,16 +1006,26 @@ int gethui(lua_State* L)
     {
         hiddenGuiRef = LUA_NOREF;
         hiddenGuiGeneration = generation;
+        Shared::HiddenGuiPtr.store(0, std::memory_order_release);
+        Shared::HiddenGuiRef.store(LUA_NOREF, std::memory_order_release);
     }
 
     if (hiddenGuiRef != LUA_NOREF)
     {
         lua_getref(L, hiddenGuiRef);
         if (lua_isuserdata(L, -1))
-            return 1;
+        {
+            lua_getfield(L, -1, ("Parent"));
+            const bool stillParented = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+            if (stillParented)
+                return 1;
+        }
         lua_pop(L, 1);
         lua_unref(L, hiddenGuiRef);
         hiddenGuiRef = LUA_NOREF;
+        Shared::HiddenGuiPtr.store(0, std::memory_order_release);
+        Shared::HiddenGuiRef.store(LUA_NOREF, std::memory_order_release);
     }
 
     lua_settop(L, 0);
@@ -1033,8 +1043,26 @@ int gethui(lua_State* L)
     lua_pushstring(L, ("OrionHiddenGui"));
     lua_setfield(L, guiIdx, ("Name"));
 
+    lua_getglobal(L, ("game"));
+    lua_getfield(L, -1, ("GetService"));
+    lua_pushvalue(L, -2);
+    lua_pushstring(L, ("CoreGui"));
+    if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isuserdata(L, -1))
+    {
+        lua_setfield(L, guiIdx, ("Parent"));
+    }
+    else
+    {
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1); // game
+
+    if (lua_isuserdata(L, guiIdx))
+        Shared::HiddenGuiPtr.store(*static_cast<uintptr_t*>(lua_touserdata(L, guiIdx)), std::memory_order_release);
+
     lua_pushvalue(L, guiIdx);
     hiddenGuiRef = lua_ref(L, -1);
+    Shared::HiddenGuiRef.store(hiddenGuiRef, std::memory_order_release);
     lua_pop(L, 1);
 
     lua_settop(L, guiIdx);

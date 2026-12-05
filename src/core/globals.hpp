@@ -46,6 +46,8 @@ inline lua_State* RobloxState;
 inline int RobloxPcallRef = LUA_NOREF;
 
 inline std::atomic<uint64_t> StateGeneration{0};
+inline std::atomic<uintptr_t> HiddenGuiPtr{0};
+inline std::atomic<int> HiddenGuiRef{LUA_NOREF};
 inline std::vector<std::string> ExecutionRequests;
 inline std::vector<std::string> CompiledExecutionRequests;
 inline std::mutex ExecutionRequestsMutex;

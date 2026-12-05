@@ -352,12 +352,345 @@ static inline void sync_executor_tls_capabilities(lua_State* L)
     }
 }
 
+static bool SafeReadPtr(uintptr_t addr, uintptr_t& out)
+{
+    if (!addr || addr < 0x10000)
+        return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
+        return false;
+    if ((mbi.State & MEM_COMMIT) == 0 || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+        return false;
+    out = *reinterpret_cast<const uintptr_t*>(addr);
+    return true;
+}
+
+static bool IsHiddenGuiOrDescendant(lua_State* L, int idx)
+{
+    const uintptr_t hidden = Shared::HiddenGuiPtr.load(std::memory_order_acquire);
+    if (!hidden || lua_type(L, idx) != LUA_TUSERDATA)
+        return false;
+    const void* ud = lua_touserdata(L, idx);
+    if (!ud)
+        return false;
+    uintptr_t cur = *static_cast<const uintptr_t*>(ud);
+    for (int depth = 0; cur && depth < 64; ++depth)
+    {
+        if (cur == hidden)
+            return true;
+        uintptr_t parent = 0;
+        if (!SafeReadPtr(cur + Offsets::Instance::Parent, parent))
+            break;
+        cur = parent;
+    }
+    return false;
+}
+
+static lua_CFunction g_origPreloadAsync = nullptr;
+static Closure* g_hookedPreloadAsyncClosure = nullptr;
+
+static int PreloadCallbackFilter(lua_State* L)
+{
+    if (lua_gettop(L) >= 1 && lua_isstring(L, 1))
+    {
+        lua_pushvalue(L, 1);
+        lua_rawget(L, lua_upvalueindex(2));
+        const bool skip = lua_toboolean(L, -1) != 0;
+        LOGF("Hooks", "PreloadCb asset=%s skip=%d argc=%d", lua_tostring(L, 1), skip ? 1 : 0, lua_gettop(L));
+        lua_pop(L, 1);
+        if (skip)
+            return 0;
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+static bool IsAncestorOfHiddenGui(lua_State* L, int idx)
+{
+    const uintptr_t hidden = Shared::HiddenGuiPtr.load(std::memory_order_acquire);
+    if (!hidden || lua_type(L, idx) != LUA_TUSERDATA)
+        return false;
+    const void* ud = lua_touserdata(L, idx);
+    if (!ud)
+        return false;
+    const uintptr_t target = *static_cast<const uintptr_t*>(ud);
+    if (!target)
+        return false;
+    uintptr_t cur = hidden;
+    for (int depth = 0; cur && depth < 64; ++depth)
+    {
+        if (cur == target)
+            return true;
+        uintptr_t parent = 0;
+        if (!SafeReadPtr(cur + Offsets::Instance::Parent, parent))
+            break;
+        cur = parent;
+    }
+    return false;
+}
+
+static void AppendChildrenExcludingHidden(lua_State* L, int instIdx, int outTblIdx, int& outPos)
+{
+    const int absInst = lua_absindex(L, instIdx);
+    const int absOut = lua_absindex(L, outTblIdx);
+    lua_getfield(L, absInst, ("GetChildren"));
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_pushvalue(L, absInst);
+    if (lua_pcall(L, 1, 1, 0) != LUA_OK || !lua_istable(L, -1))
+    {
+        lua_pop(L, 1);
+        return;
+    }
+    const int childrenIdx = lua_gettop(L);
+    const int n = static_cast<int>(lua_objlen(L, childrenIdx));
+    for (int i = 1; i <= n; ++i)
+    {
+        lua_rawgeti(L, childrenIdx, i);
+        if (IsHiddenGuiOrDescendant(L, -1))
+        {
+            lua_pop(L, 1);
+        }
+        else if (IsAncestorOfHiddenGui(L, -1))
+        {
+            AppendChildrenExcludingHidden(L, -1, absOut, outPos);
+            lua_pop(L, 1);
+        }
+        else
+        {
+            lua_rawseti(L, absOut, ++outPos);
+        }
+    }
+    lua_pop(L, 1);
+}
+
+struct ScopedMaxCapabilities
+{
+    lua_State* L;
+    RobloxExtraSpace* data = nullptr;
+    int oldIdentity = 0;
+    uint64_t oldCaps = 0;
+    uintptr_t identityPtr = 0;
+    uint64_t oldTlsId = 0;
+    uint64_t oldTlsCaps = 0;
+
+    explicit ScopedMaxCapabilities(lua_State* state) : L(state)
+    {
+        if (L && L->userdata)
+        {
+            data = static_cast<RobloxExtraSpace*>(L->userdata);
+            oldIdentity = data->Identity;
+            oldCaps = data->Capabilities;
+            data->Identity = 8;
+            data->Capabilities = MaxCapabilities;
+        }
+        if (Offsets::RobloxThread::IdentityPtr)
+        {
+            // Same caching as setthreadidentity: the TLS slot can be null on
+            // some threads, so reuse the last valid block.
+            static uintptr_t cachedRaw = 0;
+            uintptr_t raw = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
+            if (!raw)
+                raw = cachedRaw;
+            if (raw)
+                cachedRaw = raw;
+            if (raw)
+            {
+                identityPtr = Roblox::GetIdentityStruct(raw);
+                if (identityPtr)
+                {
+                    oldTlsId = *reinterpret_cast<uint64_t*>(identityPtr);
+                    oldTlsCaps = *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities);
+                    *reinterpret_cast<uint64_t*>(identityPtr) = 8;
+                    *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = MaxCapabilities;
+                }
+            }
+        }
+    }
+
+    ~ScopedMaxCapabilities()
+    {
+        if (data)
+        {
+            data->Identity = oldIdentity;
+            data->Capabilities = oldCaps;
+        }
+        if (identityPtr)
+        {
+            *reinterpret_cast<uint64_t*>(identityPtr) = oldTlsId;
+            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = oldTlsCaps;
+        }
+    }
+};
+
+// Fills the table at setIdx with every asset string used by the hidden GUI.
+static void CollectHiddenAssetSet(lua_State* L, int hiddenRef, int setIdx)
+{
+    lua_getref(L, hiddenRef);
+    if (!lua_isuserdata(L, -1))
+    {
+        lua_settop(L, setIdx);
+        return;
+    }
+    const int guiIdx = lua_gettop(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L1) -> int
+        {
+            lua_getfield(L1, 1, ("GetDescendants"));
+            lua_pushvalue(L1, 1);
+            lua_call(L1, 1, 1);
+            return 1;
+        },
+        ("getDescendants"));
+    lua_pushvalue(L, guiIdx);
+    const int dStatus = lua_pcall(L, 1, 1, 0);
+    LOGF("Hooks", "hiddenGui GetDescendants status=%d n=%d err=%s", dStatus,
+         lua_istable(L, -1) ? static_cast<int>(lua_objlen(L, -1)) : -1,
+         (dStatus != LUA_OK && lua_isstring(L, -1)) ? lua_tostring(L, -1) : "-");
+    if (dStatus == LUA_OK && lua_istable(L, -1))
+    {
+        const int descIdx = lua_gettop(L);
+        const int n = static_cast<int>(lua_objlen(L, descIdx));
+        static const char* const props[] = {"Image", "Texture", "SoundId", "MeshId"};
+        for (int i = 1; i <= n; ++i)
+        {
+            lua_rawgeti(L, descIdx, i);
+            const int itemIdx = lua_gettop(L);
+            for (const char* prop : props)
+            {
+                lua_pushcfunction(
+                    L,
+                    [](lua_State* L1) -> int
+                    {
+                        lua_getfield(L1, 1, lua_tostring(L1, 2));
+                        return 1;
+                    },
+                    ("propRead"));
+                lua_pushvalue(L, itemIdx);
+                lua_pushstring(L, prop);
+                if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isstring(L, -1) && lua_objlen(L, -1) > 0)
+                {
+                    lua_pushboolean(L, 1);
+                    lua_rawset(L, setIdx);
+                    lua_pushnil(L); // balanced by the pop below
+                }
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_settop(L, setIdx);
+}
+
+static void FilterPreloadAsyncList(lua_State* L, int listIdx)
+{
+    const int absList = lua_absindex(L, listIdx);
+    LOGF("Hooks", "FilterPreloadAsyncList enter top=%d t2=%s t3=%s hiddenRef=%d", lua_gettop(L),
+         luaL_typename(L, 2), lua_gettop(L) >= 3 ? luaL_typename(L, 3) : "none",
+         Shared::HiddenGuiRef.load(std::memory_order_acquire));
+    if (!lua_istable(L, absList))
+        return;
+
+    // Leave the instance list untouched (Roblox's own CoreGui must still be
+    // preloaded). Instead drop the hidden GUI's assets from the callback.
+    if (lua_gettop(L) < 3 || !lua_isfunction(L, 3))
+        return;
+    const int hiddenRef = Shared::HiddenGuiRef.load(std::memory_order_acquire);
+    if (hiddenRef == LUA_NOREF)
+        return;
+
+    TString* savedNamecall = L->namecall;
+    const int savedSlot = L->cachedslot;
+    const int top = lua_gettop(L);
+    lua_newtable(L);
+    const int setIdx = lua_gettop(L);
+    {
+        // Query the hidden GUI from a child of the executor thread, which
+        // legitimately holds full capabilities, instead of the game thread.
+        lua_State* E = Shared::ExploitThread;
+        if (!E || E->global != L->global)
+            E = L;
+        lua_State* W = lua_newthread(E);
+        ScopedMaxCapabilities capGuard(W);
+        lua_newtable(W);
+        CollectHiddenAssetSet(W, hiddenRef, lua_gettop(W));
+        lua_xmove(W, L, 1);
+        lua_replace(L, setIdx);
+        lua_pop(E, 1); // release the worker thread
+    }
+    {
+        int setCount = 0;
+        lua_pushnil(L);
+        while (lua_next(L, setIdx) != 0)
+        {
+            ++setCount;
+            lua_pop(L, 1);
+        }
+        LOGF("Hooks", "PreloadAsync wrap: listLen=%d hiddenAssets=%d", static_cast<int>(lua_objlen(L, absList)),
+             setCount);
+    }
+    lua_pushvalue(L, 3);
+    lua_pushvalue(L, setIdx);
+    lua_pushcclosure(L, PreloadCallbackFilter, ("PreloadCallbackFilter"), 2);
+    lua_replace(L, 3);
+    lua_settop(L, top);
+    L->namecall = savedNamecall;
+    L->cachedslot = savedSlot;
+}
+
+static int PreloadAsync_Hook(lua_State* L)
+{
+    if (!is_executor_state(L) && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 &&
+        lua_gettop(L) >= 2 && lua_istable(L, 2))
+    {
+        FilterPreloadAsyncList(L, 2);
+    }
+    return g_origPreloadAsync(L);
+}
+
+static void EnsurePreloadAsyncHooked(Closure* cl)
+{
+    if (!cl || !cl->isC || cl->c.f == PreloadAsync_Hook)
+        return;
+    if (g_origPreloadAsync == nullptr)
+    {
+        g_origPreloadAsync = cl->c.f;
+        g_hookedPreloadAsyncClosure = cl;
+    }
+    if (cl == g_hookedPreloadAsyncClosure)
+        cl->c.f = PreloadAsync_Hook;
+}
+
 int index_hook(lua_State* L)
 {
     sync_executor_tls_capabilities(L);
 
     if (!is_executor_state(L))
-        return original_index(L);
+    {
+        const int res = original_index(L);
+        if (res == 1)
+        {
+            if (Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 && IsHiddenGuiOrDescendant(L, -1))
+            {
+                lua_pop(L, 1);
+                lua_pushnil(L);
+                return 1;
+            }
+            if (lua_isstring(L, 2) && lua_isfunction(L, -1))
+            {
+                const char* keyStr = lua_tostring(L, 2);
+                if (keyStr && std::strcmp(keyStr, ("PreloadAsync")) == 0)
+                    EnsurePreloadAsyncHooked(clvalue(luaA_toobject(L, -1)));
+            }
+        }
+        return res;
+    }
 
     std::string scratch;
     std::string_view key;
@@ -439,7 +772,7 @@ int namecall_hook(lua_State* L)
     sync_executor_tls_capabilities(L);
     const bool executorState = is_executor_state(L);
 
-    if (!executorState && !has_hooked_c_closure())
+    if (!executorState && !has_hooked_c_closure() && Shared::HiddenGuiPtr.load(std::memory_order_acquire) == 0)
         return original_namecall(L);
 
     std::string scratch;
@@ -453,6 +786,54 @@ int namecall_hook(lua_State* L)
     }
 
     if (key.empty())
+        return original_namecall(L);
+
+    if (!executorState && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0)
+    {
+        if (key == "GetChildren" || key == "GetDescendants" || key == "children")
+        {
+            const int res = original_namecall(L);
+            if (res == 1 && lua_istable(L, -1))
+            {
+                const int tblIdx = lua_gettop(L);
+                const int n = static_cast<int>(lua_objlen(L, tblIdx));
+                lua_createtable(L, n, 0);
+                const int outIdx = lua_gettop(L);
+                int outPos = 0;
+                for (int i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(L, tblIdx, i);
+                    if (!IsHiddenGuiOrDescendant(L, -1))
+                        lua_rawseti(L, outIdx, ++outPos);
+                    else
+                        lua_pop(L, 1);
+                }
+                lua_remove(L, tblIdx);
+            }
+            return res;
+        }
+        if (key == "FindFirstChild" || key == "FindFirstChildOfClass" || key == "FindFirstChildWhichIsA" ||
+            key == "WaitForChild")
+        {
+            const int res = original_namecall(L);
+            if (res == 1 && IsHiddenGuiOrDescendant(L, -1))
+            {
+                lua_pop(L, 1);
+                lua_pushnil(L);
+            }
+            return res;
+        }
+        if (key == "PreloadAsync" && lua_isuserdata(L, 1) && lua_gettop(L) >= 2 && lua_istable(L, 2))
+        {
+            // Must dispatch through the native __namecall: the PreloadAsync C
+            // entrypoint relies on its own closure's upvalues and crashes when
+            // invoked under the generic __namecall frame.
+            FilterPreloadAsyncList(L, 2);
+            return original_namecall(L);
+        }
+    }
+
+    if (!executorState && !has_hooked_c_closure())
         return original_namecall(L);
 
     if (executorState)
