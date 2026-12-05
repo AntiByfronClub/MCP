@@ -135,7 +135,6 @@
     <ClCompile Include="src\core\features\hooks\hooks.cpp" />
     <ClCompile Include="src\core\features\remotes\remotes.cpp" />
     <ClCompile Include="src\core\features\rspy\rspy.cpp" />
-    <ClCompile Include="src\core\features\workspace\results_channel.cpp" />
     <ClCompile Include="src\core\features\workspace\workspace_reader.cpp" />
     <ClCompile Include="src\core\scheduler\scheduler.cpp" />
     <ClCompile Include="src\entry.cpp" />
@@ -190,6 +189,7 @@
     <ClInclude Include="src\core\diagnostics\crash_handler.hpp" />
     <ClInclude Include="src\core\diagnostics\log.hpp" />
     <ClInclude Include="src\core\execution\execution.hpp" />
+    <ClInclude Include="src\core\features\result_channel.hpp" />
     <ClInclude Include="src\core\features\hooks\hooks.hpp" />
     <ClInclude Include="src\core\features\remotes\remotes.hpp" />
     <ClInclude Include="src\core\features\rspy\rspy.hpp" />
