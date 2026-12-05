@@ -44,6 +44,8 @@ struct TrampolineCallState
     bool restoreCallbackEnv = false;
     LuaTable* savedThreadGt = nullptr;
     bool restoreThreadGt = false;
+    bool clearEnvMetatable = false;
+    int customEnvRef = LUA_NOREF;
     int scriptEnvRef = LUA_NOREF;
     bool changedIdentity = false;
     int oldIdentity = 0;
@@ -98,6 +100,17 @@ static void CleanupTrampolineCallState(lua_State* L, TrampolineCallState& st)
         st.callback->env = st.savedCallbackEnv;
         if (st.savedCallbackEnv)
             luaC_objbarrier(L, st.callback, st.savedCallbackEnv);
+    }
+    if (st.clearEnvMetatable && st.customEnvRef != LUA_NOREF)
+    {
+        lua_getref(L, st.customEnvRef);
+        if (lua_istable(L, -1))
+        {
+            lua_pushnil(L);
+            lua_setmetatable(L, -2);
+        }
+        lua_pop(L, 1);
+        lua_unref(L, st.customEnvRef);
     }
     if (st.restoreThreadGt && st.execThread)
     {
@@ -1039,7 +1052,8 @@ int tc(lua_State* L)
         st.oldIdentityCaps = st.identityThread->userdata->Capabilities;
         st.identityThread->userdata->Identity = requestedIdentity;
         st.identityThread->userdata->Capabilities =
-            requestedIdentity >= 7 ? MaxCapabilities : Roblox::GetCapabilities(&requestedIdentity);
+            requestedIdentity >= 7 ? MaxCapabilities
+                                   : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&requestedIdentity));
         st.changedIdentity = true;
 
         const uintptr_t identityPtr =
@@ -1064,6 +1078,34 @@ int tc(lua_State* L)
         if (lua_istable(L, -1))
         {
             LuaTable* customEnvTbl = hvalue(luaA_toobject(L, -1));
+            const int envIdx = lua_gettop(L);
+            if (!lua_getmetatable(L, envIdx))
+            {
+                lua_newtable(L);
+                if (st.savedCallbackEnv)
+                {
+                    luaC_threadbarrier(L);
+                    sethvalue(L, L->top, st.savedCallbackEnv);
+                    incr_top(L);
+                    lua_setfield(L, -2, ("__index"));
+                }
+                else if (st.execThread && st.execThread->gt)
+                {
+                    luaC_threadbarrier(L);
+                    sethvalue(L, L->top, st.execThread->gt);
+                    incr_top(L);
+                    lua_setfield(L, -2, ("__index"));
+                }
+                lua_setmetatable(L, envIdx);
+                lua_pushvalue(L, envIdx);
+                st.customEnvRef = lua_ref(L, -1);
+                lua_pop(L, 1);
+                st.clearEnvMetatable = true;
+            }
+            else
+            {
+                lua_pop(L, 1);
+            }
             lua_setfenv(L, 1);
             st.restoreCallbackEnv = true;
             if (st.execThread && customEnvTbl)
