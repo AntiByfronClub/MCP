@@ -753,10 +753,50 @@ int delfile(lua_State* L)
     return 0;
 }
 
+static bool HasDotOnlySegment(const char* raw, size_t len)
+{
+    size_t i = 0;
+    while (i < len)
+    {
+        while (i < len && (raw[i] == '/' || raw[i] == '\\'))
+            ++i;
+        if (i >= len)
+            break;
+        size_t start = i;
+        while (i < len && raw[i] != '/' && raw[i] != '\\')
+            ++i;
+        size_t end = i;
+        while (end > start && raw[end - 1] == ' ')
+            --end;
+        if (end > start)
+        {
+            bool allDots = true;
+            for (size_t j = start; j < end; ++j)
+            {
+                if (raw[j] != '.')
+                {
+                    allDots = false;
+                    break;
+                }
+            }
+            if (allDots)
+                return true;
+        }
+    }
+    return false;
+}
+
 int delfolder(lua_State* L)
 {
     if (IsRootRequest(L, 1))
         return Err(L, ("Cannot delete workspace folder"));
+    if (lua_isstring(L, 1))
+    {
+        size_t rawLen = 0;
+        const char* raw = lua_tolstring(L, 1, &rawLen);
+        if (raw && HasDotOnlySegment(raw, rawLen))
+            return Err(L, ("Cannot delete workspace folder"));
+    }
     const char* err = nullptr;
     wchar_t path[MAX_PATH_W] = {}, root[MAX_PATH_W] = {};
     if (!ResolvePath(L, 1, path, MAX_PATH_W, &err))

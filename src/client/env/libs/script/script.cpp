@@ -31,7 +31,6 @@
 #include "core/scheduler/scheduler.hpp"
 #include "utils/utils.hpp"
 
-#include <chrono>
 #include <lmem.h>
 
 #include <chrono>
@@ -708,16 +707,12 @@ __forceinline int getscripts(lua_State* L)
     return 1;
 }
 
-void PushGCObjectsOfType(lua_State* L, int targetType, int reserveHint)
+int PushGCObjectsOfType(lua_State* L, int targetType, int reserveHint)
 {
     lua_rawcheckstack(L, 4);
     luaC_threadbarrier(L);
 
     lua_createtable(L, reserveHint, 0);
-    lua_newtable(L);
-    lua_pushstring(L, ("kvs"));
-    lua_setfield(L, -2, ("__mode"));
-    lua_setmetatable(L, -2);
 
     struct GCOTypeContext
     {
@@ -748,6 +743,7 @@ void PushGCObjectsOfType(lua_State* L, int targetType, int reserveHint)
                   });
 
     L->global->GCthreshold = oldGCThreshold;
+    return ctx.itemsFound;
 }
 
 void PushGCObjects(lua_State* L, bool includeTables)
@@ -2094,10 +2090,17 @@ inline int filtergc(lua_State* L)
 
         PushGCObjects(L, true);
         const int gcTable = lua_gettop(L);
+        const int gcCount = lua_objlen(L, gcTable);
 
-        lua_pushnil(L);
-        while (lua_next(L, gcTable) != 0)
+        for (int i = 1; i <= gcCount; ++i)
         {
+            lua_rawgeti(L, gcTable, i);
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                continue;
+            }
+
             lua_pushvalue(L, 1);
             lua_pushvalue(L, -2);
 
@@ -2154,12 +2157,12 @@ inline int filtergc(lua_State* L)
             keyTypesIdx = fetchOpt("KeyTypes");
         }
 
-        PushGCObjectsOfType(L, LUA_TTABLE, 4096);
+        const int gcCount = PushGCObjectsOfType(L, LUA_TTABLE, 4096);
         const int gcTable = lua_gettop(L);
 
-        lua_pushnil(L);
-        while (lua_next(L, gcTable) != 0)
+        for (int i = 1; i <= gcCount; ++i)
         {
+            lua_rawgeti(L, gcTable, i);
             bool passed = true;
             const int currentTable = lua_gettop(L);
 
@@ -2279,12 +2282,12 @@ inline int filtergc(lua_State* L)
 
         const bool requiresLClosure = hasHash || constantsIdx != 0 || upvaluesIdx != 0;
 
-        PushGCObjectsOfType(L, LUA_TFUNCTION, 4096);
+        const int gcCount = PushGCObjectsOfType(L, LUA_TFUNCTION, 4096);
         const int gcTable = lua_gettop(L);
 
-        lua_pushnil(L);
-        while (lua_next(L, gcTable) != 0)
+        for (int i = 1; i <= gcCount; ++i)
         {
+            lua_rawgeti(L, gcTable, i);
             const int currentFunc = lua_gettop(L);
             Closure* currentClosure = clvalue(luaA_toobject(L, currentFunc));
             const bool isCClosure = currentClosure->isC != 0;
@@ -2371,11 +2374,11 @@ inline int filtergc(lua_State* L)
             lua_pop(L, 1);
         }
 
-        PushGCObjectsOfType(L, LUA_TTHREAD, 256);
+        const int gcCount = PushGCObjectsOfType(L, LUA_TTHREAD, 256);
         const int gcTable = lua_gettop(L);
-        lua_pushnil(L);
-        while (lua_next(L, gcTable) != 0)
+        for (int i = 1; i <= gcCount; ++i)
         {
+            lua_rawgeti(L, gcTable, i);
             const bool passed = !(ignoreExecutor && FilterGCUtils::isExecutorThreadValue(L, lua_gettop(L)));
             if (passed)
             {
@@ -2417,11 +2420,11 @@ inline int filtergc(lua_State* L)
                 lua_pop(L, 1);
         }
 
-        PushGCObjectsOfType(L, LUA_TUSERDATA, 2048);
+        const int gcCount = PushGCObjectsOfType(L, LUA_TUSERDATA, 2048);
         const int gcTable = lua_gettop(L);
-        lua_pushnil(L);
-        while (lua_next(L, gcTable) != 0)
+        for (int i = 1; i <= gcCount; ++i)
         {
+            lua_rawgeti(L, gcTable, i);
             bool passed = true;
             const int currentUd = lua_gettop(L);
 
