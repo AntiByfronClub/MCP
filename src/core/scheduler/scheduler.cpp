@@ -289,11 +289,14 @@ static void RestoreJobVtableSafely()
 }
 
 static std::mutex g_StepHookMutex;
+static int g_InitExceptionCount = 0;
+constexpr int kMaxInitExceptions = 3;
 
 void Reset()
 {
     Shared::JobStepLocked = true;
     Shared::IsInitializedOnGame = false;
+    g_InitExceptionCount = 0;
     Shared::StateGeneration.fetch_add(1);
 
     std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
@@ -379,6 +382,7 @@ static bool InitializeGameImpl()
     Environment->initalizeEnvironment(Shared::ExploitThread);
 
     Shared::IsInitializedOnGame = true;
+    g_InitExceptionCount = 0;
     LastSchedulerError.clear();
     LOGF("TaskScheduler", "Execution initialized: context=%p main=%p executor=%p",
          reinterpret_cast<void*>(ScriptContext), MainThread, Shared::ExploitThread);
@@ -397,9 +401,20 @@ static bool InitializeGame()
         Shared::IsInitializedOnGame = false;
         Shared::RobloxState = nullptr;
         Shared::ExploitThread = nullptr;
+        ++g_InitExceptionCount;
         char Message[256]{};
-        snprintf(Message, sizeof(Message), "Initialization exception 0x%08lX during %s", GetExceptionCode(),
-                 InitializationPhase);
+        if (g_InitExceptionCount >= kMaxInitExceptions)
+        {
+            Shared::JobStepLocked = true;
+            snprintf(Message, sizeof(Message),
+                     "Initialization exception 0x%08lX during %s (%d/%d) — locking step hook to stop retries",
+                     GetExceptionCode(), InitializationPhase, g_InitExceptionCount, kMaxInitExceptions);
+        }
+        else
+        {
+            snprintf(Message, sizeof(Message), "Initialization exception 0x%08lX during %s (%d/%d)", GetExceptionCode(),
+                     InitializationPhase, g_InitExceptionCount, kMaxInitExceptions);
+        }
         ReportSchedulerError(Message);
         return false;
     }
