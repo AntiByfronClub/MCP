@@ -236,70 +236,25 @@ inline int hookmetamethod(lua_State* L)
     luaL_checktype(L, 2, LUA_TSTRING);
     luaL_checktype(L, 3, LUA_TFUNCTION);
 
-    const char* metamethod = lua_tostring(L, 2);
-
     if (!lua_getmetatable(L, 1))
-    {
         luaL_argerror(L, 1, ("object has no metatable"));
-    }
-    int mt_idx = lua_gettop(L);
 
-    lua_rawgetfield(L, mt_idx, metamethod);
+    const int mta = lua_gettop(L);
+    const char* method = lua_tostring(L, 2);
+    lua_rawgetfield(L, mta, method);
+
     if (!lua_isfunction(L, -1))
-        luaL_argerror(L, 2, "metamethod is not a function");
-    int old_method = lua_gettop(L);
-    Closure* target = clvalue(luaA_toobject(L, old_method));
-
-    if (strcmp(metamethod, "__namecall") == 0 && lua_isuserdata(L, 1))
     {
-        const int wasReadOnly = lua_getreadonly(L, mt_idx);
-        lua_setreadonly(L, mt_idx, 0);
-
-        Closure* hookClosure = clvalue(luaA_toobject(L, 3));
-        const bool isRestore = (target == hookClosure) ||
-                               (hookClosure->isC && hookClosure->c.f == NamecallWrapperCall) ||
-                               (target->isC && target->c.f == NamecallWrapperCall && target->nupvalues >= 2 &&
-                                ttisfunction(&target->c.upvals[1]) && clvalue(&target->c.upvals[1]) == hookClosure);
-
-        Closures::ensure_debug_info_hook(L);
-        if (isRestore)
-        {
-            Closures::UnhideClosure(L, target);
-            if (target->isC && target->c.f == NamecallWrapperCall && target->nupvalues >= 1 &&
-                ttisfunction(&target->c.upvals[0]))
-            {
-                Closures::UnhideClosure(L, clvalue(&target->c.upvals[0]));
-            }
-            lua_pushvalue(L, 3);
-            lua_rawsetfield(L, mt_idx, "__namecall");
-        }
-        else
-        {
-            Closures::HideClosure(L, hookClosure);
-            lua_pushvalue(L, 3);
-            lua_pushvalue(L, old_method);
-            lua_pushcclosurek(L, NamecallWrapperCall, nullptr, 2, Closures::DispatchContinuation);
-            lua_rawsetfield(L, mt_idx, "__namecall");
-        }
-
-        lua_setreadonly(L, mt_idx, wasReadOnly);
-        lua_pushvalue(L, old_method);
-        return 1;
+        lua_pop(L, 2);
+        luaL_argerror(L, 2, ("metamethod is not a function"));
     }
 
-    // Preserve the metatable slot and all existing references to the
-    // closure. hookfunction returns an anchored copy of its old body.
-    Closures::ensure_debug_info_hook(L);
-    const char* targetType = luaL_typename(L, 1);
-    const bool isInstanceTarget = lua_isuserdata(L, 1) && targetType && std::strcmp(targetType, "Instance") == 0;
-    const int results = Closures::hookfunction(L, old_method, 3);
-    if (isInstanceTarget)
-    {
-        auto record = Closures::HookRecords.find(target);
-        if (record != Closures::HookRecords.end())
-            record->second.PreserveFrameIdentity = true;
-    }
-    return results;
+    const int current = lua_gettop(L);
+    lua_pushcfunction(L, Closures::hookfunction, ("hookmetamethod"));
+    lua_pushvalue(L, current);
+    lua_pushvalue(L, 3);
+    lua_call(L, 2, 1);
+    return 1;
 }
 
 int iswritable(lua_State* L)
