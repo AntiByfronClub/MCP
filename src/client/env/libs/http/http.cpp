@@ -488,6 +488,19 @@ static void http_cache_store(const std::string& url, const std::string& body)
     httpCache[url] = body;
 }
 
+static char kHttpErrorMarker = 0;
+
+int module::core::environment::c_http::http_get_cont(lua_State* L, int)
+{
+    const int top = lua_gettop(L);
+    if (top >= 2 && lua_islightuserdata(L, top - 1) && lua_touserdata(L, top - 1) == &kHttpErrorMarker)
+    {
+        const char* err = lua_tostring(L, top);
+        luaL_error(L, ("%s"), err ? err : ("HttpGet failed"));
+    }
+    return top >= 1 ? 1 : 0;
+}
+
 inline int module::core::environment::c_http::http_get(lua_State* L)
 {
     std::string url;
@@ -575,7 +588,7 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
                                             // native exception", so report nil plus the reason instead.
                                             if (!result.success)
                                             {
-                                                lua_pushnil(L);
+                                                lua_pushlightuserdata(L, &kHttpErrorMarker);
                                                 lua_pushstring(L, result.error.empty() ? ("request failed")
                                                                                        : result.error.c_str());
                                                 return 2;
@@ -583,7 +596,7 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
 
                                             if (result.status_code < 200 || result.status_code >= 300)
                                             {
-                                                lua_pushnil(L);
+                                                lua_pushlightuserdata(L, &kHttpErrorMarker);
                                                 lua_pushfstring(L, ("HTTP %d"), result.status_code);
                                                 return 2;
                                             }
@@ -940,7 +953,9 @@ void module::core::environment::c_http::register_lib(lua_State* L)
 {
     funcnameinc = 0;
 
-    Environment->make_global(L, ("HttpGet"), c_http::http_get, funcnameinc++);
+    lua_pushcclosurek(L, c_http::http_get, ("HttpGet"), 0, c_http::http_get_cont);
+    Environment->TrackClosure(clvalue(index2addr(L, -1)));
+    lua_setglobal(L, ("HttpGet"));
     Environment->make_global(L, ("HttpPost"), c_http::http_post, funcnameinc++);
     Environment->make_global(L, ("request"), c_http::request, funcnameinc++);
 

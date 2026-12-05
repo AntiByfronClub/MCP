@@ -24,7 +24,7 @@
 namespace Oth
 {
 int tc(lua_State* L);
-bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine);
+bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine, int* outFuncRef = nullptr);
 } // namespace Oth
 
 namespace Closures
@@ -1569,6 +1569,7 @@ static int debug_info_wrapper(lua_State* L)
     bool hasFakeFrame = false;
     std::string fakeFrameName;
     int fakeFrameLine = 0;
+    int fakeFrameFuncRef = LUA_NOREF;
     const char* fakeFrameWhat = nullptr;
     if (fnIdx != 0)
     {
@@ -1615,7 +1616,7 @@ static int debug_info_wrapper(lua_State* L)
                         const bool isTrampolineFrame =
                             (body && body->isC && body->c.f == Oth::tc) ||
                             (L1 != L && frame == L1->base_ci);
-                        if (isTrampolineFrame && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine))
+                        if (isTrampolineFrame && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef))
                         {
                             hasFakeFrame = true;
                             if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
@@ -1676,6 +1677,34 @@ static int debug_info_wrapper(lua_State* L)
     }
     if (hasFakeFrame && fakeFrameWhat && results > 0)
     {
+        if (fakeFrameFuncRef != LUA_NOREF)
+        {
+            lua_getref(L, fakeFrameFuncRef);
+            lua_pushstring(L, fakeFrameWhat);
+            int fakeResCount = 0;
+            if (OrigDebugInfoFn)
+            {
+                lua_pushvalue(L, -2);
+                lua_pushvalue(L, -2);
+                const int before = lua_gettop(L) - 2;
+                fakeResCount = OrigDebugInfoFn(L);
+                const int fakeBase = before + 1;
+                if (fakeResCount == results)
+                {
+                    for (int k = 0; k < results; ++k)
+                    {
+                        lua_pushvalue(L, fakeBase + k);
+                        lua_replace(L, retBase + k);
+                    }
+                }
+                lua_settop(L, retBase + results - 1);
+            }
+            else
+            {
+                lua_pop(L, 2);
+            }
+        }
+
         int resIdx = retBase;
         for (int i = 0; fakeFrameWhat[i] && resIdx < retBase + results; ++i)
         {
@@ -1683,13 +1712,22 @@ static int debug_info_wrapper(lua_State* L)
                 resIdx += 2;
             else if (fakeFrameWhat[i] == 'n')
             {
-                lua_pushlstring(L, fakeFrameName.data(), fakeFrameName.size());
-                lua_replace(L, resIdx);
+                if (!fakeFrameName.empty())
+                {
+                    lua_pushlstring(L, fakeFrameName.data(), fakeFrameName.size());
+                    lua_replace(L, resIdx);
+                }
                 resIdx += 1;
             }
             else if (fakeFrameWhat[i] == 'l')
             {
                 lua_pushinteger(L, fakeFrameLine);
+                lua_replace(L, resIdx);
+                resIdx += 1;
+            }
+            else if (fakeFrameWhat[i] == 'f' && fakeFrameFuncRef != LUA_NOREF)
+            {
+                lua_getref(L, fakeFrameFuncRef);
                 lua_replace(L, resIdx);
                 resIdx += 1;
             }

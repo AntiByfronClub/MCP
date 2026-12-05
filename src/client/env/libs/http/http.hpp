@@ -119,6 +119,7 @@ struct c_http
     static std::string get_status_phrase(int code);
 
     static int http_get(lua_State* L);
+    static int http_get_cont(lua_State* L, int status);
     static int http_post(lua_State* L);
     static int request(lua_State* L);
 

@@ -26,15 +26,23 @@ std::atomic<bool> g_inTrampoline{false};
 // Counter, not a flag: concurrent/nested trampoline calls must not clear
 // an outer call's game-thread state before checkcaller observes it.
 std::atomic<int> g_trampolineGameThread{0};
-std::unordered_map<lua_State*, std::pair<std::string, int>> g_activeFakeFrames;
+struct FakeFrameInfo
+{
+    std::string name;
+    int line = 0;
+    int funcRef = LUA_NOREF;
+};
+std::unordered_map<lua_State*, FakeFrameInfo> g_activeFakeFrames;
 
-bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine)
+bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine, int* outFuncRef)
 {
     auto it = g_activeFakeFrames.find(L);
     if (it == g_activeFakeFrames.end())
         return false;
-    outName = it->second.first;
-    outLine = it->second.second;
+    outName = it->second.name;
+    outLine = it->second.line;
+    if (outFuncRef)
+        *outFuncRef = it->second.funcRef;
     return true;
 }
 
@@ -923,8 +931,6 @@ int tc(lua_State* L)
         else
             lua_pop(L, 1);
     }
-    if (fakeFuncRef != LUA_NOREF)
-        lua_unref(L, fakeFuncRef);
     uint64_t savedTargetCapabilities =
         targetThread && targetThread->userdata ? targetThread->userdata->Capabilities : 0;
     int scriptEnvRef = LUA_NOREF;
@@ -987,7 +993,7 @@ int tc(lua_State* L)
     lua_State* execThread = targetThread ? targetThread : L;
     const bool hasFakeFrame = (fakeFuncRef != LUA_NOREF || fakeLine > 0);
     if (hasFakeFrame)
-        g_activeFakeFrames[execThread] = {name, fakeLine};
+        g_activeFakeFrames[execThread] = {name, fakeLine, fakeFuncRef};
 
     if (targetThread)
     {
@@ -1032,6 +1038,8 @@ int tc(lua_State* L)
     }
     if (hasFakeFrame)
         g_activeFakeFrames.erase(execThread);
+    if (fakeFuncRef != LUA_NOREF)
+        lua_unref(L, fakeFuncRef);
     if (requestedGameThread)
         g_trampolineGameThread.fetch_sub(1, std::memory_order_acq_rel);
     g_inTrampoline.store(false, std::memory_order_release);

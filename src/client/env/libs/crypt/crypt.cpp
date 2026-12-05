@@ -9,6 +9,7 @@
 #include <lapi.h>
 #include <ltable.h>
 #include <wincrypt.h>
+#include <zstd/zstd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -1035,6 +1036,71 @@ inline int lz4decompress(lua_State* L)
     return 1;
 }
 
+inline int zstdcompress(lua_State* L)
+{
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 1, &len);
+    const int level = lua_isnumber(L, 2) ? static_cast<int>(lua_tointeger(L, 2)) : ZSTD_CLEVEL_DEFAULT;
+    const size_t bound = ZSTD_compressBound(len);
+    std::string out(bound, '\0');
+    const size_t written = ZSTD_compress(out.data(), out.size(), data, len, level);
+    if (ZSTD_isError(written))
+        luaL_error(L, ("zstdcompress failed: %s"), ZSTD_getErrorName(written));
+    lua_pushlstring(L, out.data(), written);
+    return 1;
+}
+
+inline int zstddecompress(lua_State* L)
+{
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 1, &len);
+    const unsigned long long frameSize = ZSTD_getFrameContentSize(data, len);
+    constexpr unsigned long long kMaxDecompressed = 256ull * 1024ull * 1024ull;
+
+    if (frameSize == ZSTD_CONTENTSIZE_ERROR)
+        luaL_error(L, ("invalid zstd data"));
+
+    if (frameSize != ZSTD_CONTENTSIZE_UNKNOWN)
+    {
+        if (frameSize > kMaxDecompressed)
+            luaL_error(L, ("zstd payload too large"));
+        std::string out(static_cast<size_t>(frameSize), '\0');
+        const size_t written = ZSTD_decompress(out.data(), out.size(), data, len);
+        if (ZSTD_isError(written))
+            luaL_error(L, ("invalid zstd data"));
+        lua_pushlstring(L, out.data(), written);
+        return 1;
+    }
+
+    ZSTD_DStream* ds = ZSTD_createDStream();
+    if (!ds)
+        luaL_error(L, ("zstddecompress out of memory"));
+
+    ZSTD_initDStream(ds);
+    ZSTD_inBuffer inBuf{data, len, 0};
+    std::string out;
+    std::vector<char> chunk(ZSTD_DStreamOutSize());
+    while (inBuf.pos < inBuf.size)
+    {
+        ZSTD_outBuffer outBuf{chunk.data(), chunk.size(), 0};
+        const size_t ret = ZSTD_decompressStream(ds, &outBuf, &inBuf);
+        if (ZSTD_isError(ret))
+        {
+            ZSTD_freeDStream(ds);
+            luaL_error(L, ("invalid zstd data"));
+        }
+        if (out.size() + outBuf.pos > kMaxDecompressed)
+        {
+            ZSTD_freeDStream(ds);
+            luaL_error(L, ("zstd payload too large"));
+        }
+        out.append(chunk.data(), outBuf.pos);
+    }
+    ZSTD_freeDStream(ds);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
 std::size_t calculateProtoBytesSize(const Proto* proto)
 {
     std::size_t size = 2 * sizeof(std::byte);
@@ -1337,6 +1403,8 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("base64_decode"), base64_decode, funcnameinc++);
     Environment->make_global(L, ("lz4compress"), lz4compress, funcnameinc++);
     Environment->make_global(L, ("lz4decompress"), lz4decompress, funcnameinc++);
+    Environment->make_global(L, ("zstdcompress"), zstdcompress, funcnameinc++);
+    Environment->make_global(L, ("zstddecompress"), zstddecompress, funcnameinc++);
 
     lua_newtable(L);
     lua_setreadonly(L, -1, false);
@@ -1360,6 +1428,8 @@ void register_lib(lua_State* L)
     Environment->make_table_function(L, ("random"), random, funcnameinc++);
     Environment->make_table_function(L, ("lz4compress"), lz4compress, funcnameinc++);
     Environment->make_table_function(L, ("lz4decompress"), lz4decompress, funcnameinc++);
+    Environment->make_table_function(L, ("zstdcompress"), zstdcompress, funcnameinc++);
+    Environment->make_table_function(L, ("zstddecompress"), zstddecompress, funcnameinc++);
 
     lua_newtable(L);
     lua_setreadonly(L, -1, false);
@@ -1367,6 +1437,8 @@ void register_lib(lua_State* L)
     Environment->make_table_function(L, ("decode"), base64decode, funcnameinc++);
     Environment->make_table_function(L, ("lz4compress"), lz4compress, funcnameinc++);
     Environment->make_table_function(L, ("lz4decompress"), lz4decompress, funcnameinc++);
+    Environment->make_table_function(L, ("zstdcompress"), zstdcompress, funcnameinc++);
+    Environment->make_table_function(L, ("zstddecompress"), zstddecompress, funcnameinc++);
     lua_setreadonly(L, -1, true);
     lua_setfield(L, -2, ("base64"));
 

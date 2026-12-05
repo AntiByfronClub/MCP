@@ -310,7 +310,10 @@ static bool push_executor_method(lua_State* L, std::string_view key)
     if (!lua_isfunction(L, -1))
     {
         lua_pop(L, 1);
-        lua_pushcclosure(L, function, debugName, 0);
+        lua_Continuation cont = (function == module::core::environment::c_http::http_get)
+                                    ? module::core::environment::c_http::http_get_cont
+                                    : nullptr;
+        lua_pushcclosurek(L, function, debugName, 0, cont);
         lua_pushvalue(L, -1);
         lua_rawsetfield(L, LUA_REGISTRYINDEX, registryKey);
     }
@@ -537,6 +540,11 @@ int namecall_hook(lua_State* L)
     return original_namecall(L);
 }
 
+static int namecall_cont(lua_State* L, int status)
+{
+    return module::core::environment::c_http::http_get_cont(L, status);
+}
+
 bool IsInstanceNamecallFunction(lua_CFunction function)
 {
     return function == namecall_hook || function == original_namecall;
@@ -589,6 +597,8 @@ void initialize_hooks(lua_State* L)
         if (original_namecall == nullptr)
             original_namecall = namecall_closure->c.f;
         namecall_closure->c.f = namecall_hook;
+        if (namecall_closure->c.cont == nullptr)
+            namecall_closure->c.cont = namecall_cont;
     }
     lua_pop(L, 1);
 

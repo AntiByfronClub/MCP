@@ -2239,6 +2239,7 @@ int firetouchinterest(lua_State* LS)
         s_activeTouches.insert(pairKey);
     }
 
+    bool firedViaEngine = false;
     if (BasePart && BasePartTouch)
     {
         uintptr_t Touch1 = 0;
@@ -2256,12 +2257,16 @@ int firetouchinterest(lua_State* LS)
             if (Overlap)
             {
                 Roblox::FireTouchInterest(Overlap, Touch1, Touch2, Toggle != 0, true);
+                firedViaEngine = true;
             }
         }
     }
 
-    dispatch_touch_signal(LS, 1, 2, Toggle == 0 ? "Touched" : "TouchEnded");
-    dispatch_touch_signal(LS, 2, 1, Toggle == 0 ? "Touched" : "TouchEnded");
+    if (!firedViaEngine)
+    {
+        dispatch_touch_signal(LS, 1, 2, Toggle == 0 ? "Touched" : "TouchEnded");
+        dispatch_touch_signal(LS, 2, 1, Toggle == 0 ? "Touched" : "TouchEnded");
+    }
 
     return 0;
 }
