@@ -461,9 +461,67 @@ void EndNamecallFrame(lua_State* L)
         NamecallFrames.erase(found);
 }
 
+static std::unordered_map<lua_State*, std::vector<int>> g_builtinPcallFrames;
+static std::mutex g_builtinPcallMutex;
+
+static void PushBuiltinPcallFrame(lua_State* L, int ciDepth)
+{
+    std::lock_guard<std::mutex> lk(g_builtinPcallMutex);
+    g_builtinPcallFrames[L].push_back(ciDepth);
+}
+
+static bool PopBuiltinPcallFrameIfMatch(lua_State* L, int ciDepth)
+{
+    std::lock_guard<std::mutex> lk(g_builtinPcallMutex);
+    auto it = g_builtinPcallFrames.find(L);
+    if (it == g_builtinPcallFrames.end() || it->second.empty() || it->second.back() != ciDepth)
+        return false;
+    it->second.pop_back();
+    if (it->second.empty())
+        g_builtinPcallFrames.erase(it);
+    return true;
+}
+
+inline int HookCDispatcher(lua_State* L);
+static const char* strip_error_location(const char* msg, size_t len, size_t& outLen);
+
+static void ThrowFormattedDispatcherError(lua_State* L)
+{
+    if (lua_isstring(L, -1))
+    {
+        size_t len = 0;
+        const char* err = lua_tolstring(L, -1, &len);
+        size_t strippedLen = 0;
+        const char* stripped = strip_error_location(err, len, strippedLen);
+        const bool hadLocation = (stripped != err);
+        Closure* cur = curr_func(L);
+        const bool isNewCC = cur && cur->isC && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
+        if (isNewCC)
+        {
+            lua_pushlstring(L, stripped, strippedLen);
+        }
+        else if (hadLocation)
+        {
+            luaL_where(L, 1);
+            lua_pushlstring(L, stripped, strippedLen);
+            lua_concat(L, 2);
+        }
+    }
+    lua_error(L);
+}
+
 int DispatchContinuation(lua_State* L, int status)
 {
     EndNamecallFrame(L);
+    const int ciDepth = int(L->ci - L->base_ci);
+    if (PopBuiltinPcallFrameIfMatch(L, ciDepth))
+    {
+        const bool ok = lua_gettop(L) >= 1 && lua_toboolean(L, 1) != 0;
+        if (lua_gettop(L) >= 1)
+            lua_remove(L, 1);
+        if (!ok)
+            ThrowFormattedDispatcherError(L);
+    }
     return lua_gettop(L);
 }
 
@@ -498,7 +556,7 @@ static const char* strip_error_location(const char* msg, size_t len, size_t& out
 
 static inline int call_referenced_function(lua_State* L, int ref)
 {
-    lua_checkstack(L, 2);
+    lua_checkstack(L, 3);
     lua_getref(L, ref);
     if (!lua_isfunction(L, -1))
     {
@@ -507,43 +565,37 @@ static inline int call_referenced_function(lua_State* L, int ref)
 
     lua_insert(L, 1);
 
-    struct CallCtx
+    Closure* pcallCl = L->global ? L->global->builtinPcall : nullptr;
+    if (pcallCl)
     {
-        StkId func;
-    } ctx{L->base};
-    auto run = [](lua_State* L1, void* ud)
-    {
-        luaD_callint(L1, static_cast<CallCtx*>(ud)->func, LUA_MULTRET, lua_isyieldable(L1) != 0);
-    };
-    const int status = luaD_pcall(L, run, &ctx, savestack(L, ctx.func), 0);
-    if (status == 0 && isyielded(L))
-        return C_CALL_YIELD;
-    if (status != LUA_OK)
-    {
-        if (lua_isstring(L, -1))
         {
-            size_t len = 0;
-            const char* err = lua_tolstring(L, -1, &len);
-            size_t strippedLen = 0;
-            const char* stripped = strip_error_location(err, len, strippedLen);
-            const bool hadLocation = (stripped != err);
-            Closure* cur = curr_func(L);
-            const bool isNewCC = cur && cur->isC && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
-            if (isNewCC)
-            {
-                lua_pushlstring(L, stripped, strippedLen);
-            }
-            else if (hadLocation)
-            {
-                luaL_where(L, 1);
-                lua_pushlstring(L, stripped, strippedLen);
-                lua_concat(L, 2);
-            }
+            std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+            auto rec = HookRecords.find(pcallCl);
+            if (rec != HookRecords.end() && rec->second.OriginalClosure)
+                pcallCl = rec->second.OriginalClosure;
         }
-        lua_error(L);
+        luaC_threadbarrier(L);
+        setclvalue(L, L->top, pcallCl);
+        incr_top(L);
+        lua_insert(L, 1);
+
+        const int ciDepth = int(L->ci - L->base_ci);
+        PushBuiltinPcallFrame(L, ciDepth);
+        luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
+        if (isyielded(L) || L->status == SCHEDULED_REENTRY || L->status == LUA_YIELD || L->status == LUA_BREAK)
+            return C_CALL_YIELD;
+
+        PopBuiltinPcallFrameIfMatch(L, ciDepth);
+        const bool ok = lua_gettop(L) >= 1 && lua_toboolean(L, 1) != 0;
+        if (lua_gettop(L) >= 1)
+            lua_remove(L, 1);
+        if (!ok)
+            ThrowFormattedDispatcherError(L);
+        return lua_gettop(L);
     }
-    int result = finish_yieldable_call(L);
-    return result;
+
+    luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
+    return finish_yieldable_call(L);
 }
 
 Closure* clone_closure(lua_State* L, Closure* source)
