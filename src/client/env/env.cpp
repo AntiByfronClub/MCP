@@ -695,33 +695,47 @@ function Signal.new()
 end
 
 function Signal:Connect(callback)
+    if type(callback) ~= "function" then
+        error("Signal:Connect expects a function", 2)
+    end
+
+    local connections = self._connections
     local conn = {
+        Connected = true,
+        _connected = true,
         _callback = callback,
         _signal = self,
-        _connected = true,
     }
-    conn.Disconnect = function(c)
-        c._connected = false
-        for i, v in ipairs(self._connections) do
-            if v == c then
-                table.remove(self._connections, i)
+
+    local function disconnect()
+        if not conn.Connected then
+            return
+        end
+        conn.Connected = false
+        conn._connected = false
+        for i = #connections, 1, -1 do
+            if connections[i] == conn then
+                table.remove(connections, i)
                 break
             end
         end
     end
-    table.insert(self._connections, conn)
+
+    conn.Disconnect = disconnect
+    conn.Destroy = disconnect
+    table.insert(connections, conn)
     return conn
 end
 
 function Signal:Once(callback)
-    -- task.spawn runs synchronously, so the callback can fire before
-    -- Connect() has returned and assigned `conn`. Disconnect through the
-    -- signal instead of capturing a possibly-nil upvalue.
+    if type(callback) ~= "function" then
+        error("Signal:Once expects a function", 2)
+    end
+
     local conn
     conn = self:Connect(function(...)
-        local current = conn
-        if current then
-            current:Disconnect()
+        if conn then
+            conn:Disconnect()
         end
         callback(...)
     end)
@@ -729,29 +743,40 @@ function Signal:Once(callback)
 end
 
 function Signal:Fire(...)
-    -- copy first: callbacks may connect/disconnect while iterating
     local snapshot = table.clone(self._connections)
-    for _, conn in ipairs(snapshot) do
-        if conn._connected then
+    for i = 1, #snapshot do
+        local conn = snapshot[i]
+        if conn.Connected then
             task.spawn(conn._callback, ...)
         end
     end
 end
 
 function Signal:Wait()
-    -- Subscribe immediately, then park through task.wait so the fire can be
-    -- delivered by the scheduler. Firing from another thread resumes here
-    -- because task.wait yields through the scheduler's own yield/resume.
-    local pack = nil
-    local conn = self:Connect(function(...)
-        pack = table.pack(...)
+    local thread = coroutine.running()
+    local conn
+    conn = self:Connect(function(...)
+        if conn then
+            conn:Disconnect()
+        end
+        if coroutine.status(thread) == "suspended" then
+            task.spawn(thread, ...)
+        end
     end)
-
-    repeat task.wait() until pack ~= nil
-
-    conn:Disconnect()
-    return table.unpack(pack, 1, pack.n)
+    return coroutine.yield()
 end
+
+function Signal:DisconnectAll()
+    local connections = self._connections
+    for i = #connections, 1, -1 do
+        local conn = connections[i]
+        conn.Connected = false
+        conn._connected = false
+        connections[i] = nil
+    end
+end
+
+Signal.Destroy = Signal.DisconnectAll
 
 getgenv().Signal = Signal)LUA";
     std::string websocketScript = R"LUA(
