@@ -944,8 +944,19 @@ int fireproximityprompt(lua_State* L)
 
 int fireclickdetector(lua_State* L)
 {
-
     luaL_checktype(L, 1, LUA_TUSERDATA);
+    const char* tn = luaL_typename(L, 1);
+    if (!tn || strcmp(tn, "Instance") != 0)
+        luaL_argerror(L, 1, ("Expected an Instance"));
+
+    lua_getfield(L, 1, ("IsA"));
+    lua_pushvalue(L, 1);
+    lua_pushstring(L, ("ClickDetector"));
+    lua_call(L, 2, 1);
+    const bool isDetector = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    if (!isDetector)
+        luaL_argerror(L, 1, ("Expected a ClickDetector"));
 
     auto FireDistance = luaL_optnumber(L, 2, 0);
     auto EventName = luaL_optstring(L, 3, ("MouseClick"));
@@ -954,27 +965,36 @@ int fireclickdetector(lua_State* L)
     lua_getfield(L, -1, ("GetService"));
     lua_insert(L, -2);
     lua_pushstring(L, ("Players"));
-    lua_pcall(L, 2, 1, 0);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_isuserdata(L, -1))
+        luaL_error(L, ("Failed to get Players service"));
     lua_getfield(L, -1, ("LocalPlayer"));
+    if (!lua_isuserdata(L, -1))
+        luaL_error(L, ("LocalPlayer is unavailable"));
+
+    void* detector = *static_cast<void**>(lua_touserdata(L, 1));
+    void* player = *static_cast<void**>(lua_touserdata(L, -1));
+    if (!detector || !player)
+        return 0;
 
     if (strcmp(EventName, ("MouseClick")) == 0)
     {
-        Roblox::FireMouseClick(*static_cast<void**>(lua_touserdata(L, 1)), FireDistance,
-                               *static_cast<void**>(lua_touserdata(L, -1)));
+        Roblox::FireMouseClick(detector, FireDistance, player);
     }
     else if (strcmp(EventName, ("RightMouseClick")) == 0)
     {
-        Roblox::FireRightMouseClick(*static_cast<void**>(lua_touserdata(L, 1)), FireDistance,
-                                    *static_cast<void**>(lua_touserdata(L, -1)));
+        Roblox::FireRightMouseClick(detector, FireDistance, player);
     }
     else if (strcmp(EventName, ("MouseHoverEnter")) == 0)
     {
-        Roblox::FireMouseHover(*static_cast<void**>(lua_touserdata(L, 1)), *static_cast<void**>(lua_touserdata(L, -1)));
+        Roblox::FireMouseHover(detector, player);
     }
     else if (strcmp(EventName, ("MouseHoverLeave")) == 0)
     {
-        Roblox::FireMouseHoverLeave(*static_cast<void**>(lua_touserdata(L, 1)),
-                                    *static_cast<void**>(lua_touserdata(L, -1)));
+        Roblox::FireMouseHoverLeave(detector, player);
+    }
+    else
+    {
+        luaL_argerror(L, 3, ("Invalid ClickDetector event name"));
     }
 
     return 0;
@@ -2073,9 +2093,25 @@ static void dispatch_touch_signal(lua_State* L, int ownerIndex, int otherIndex, 
 
 int firetouchinterest(lua_State* LS)
 {
-
     luaL_checktype(LS, 1, LUA_TUSERDATA);
     luaL_checktype(LS, 2, LUA_TUSERDATA);
+
+    auto checkBasePart = [LS](int idx)
+    {
+        const char* tn = luaL_typename(LS, idx);
+        if (!tn || strcmp(tn, "Instance") != 0)
+            luaL_argerror(LS, idx, ("Expected an Instance"));
+        lua_getfield(LS, idx, ("IsA"));
+        lua_pushvalue(LS, idx);
+        lua_pushstring(LS, ("BasePart"));
+        lua_call(LS, 2, 1);
+        const bool ok = lua_toboolean(LS, -1) != 0;
+        lua_pop(LS, 1);
+        if (!ok)
+            luaL_argerror(LS, idx, ("Expected a BasePart"));
+    };
+    checkBasePart(1);
+    checkBasePart(2);
 
     uintptr_t BasePart = *reinterpret_cast<uintptr_t*>(lua_touserdata(LS, 1));
     uintptr_t BasePartTouch = *reinterpret_cast<uintptr_t*>(lua_touserdata(LS, 2));

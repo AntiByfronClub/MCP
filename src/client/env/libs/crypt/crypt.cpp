@@ -1,10 +1,11 @@
-﻿#include "Crypt.hpp"
+#include "Crypt.hpp"
 
 #include "client/env/env.hpp"
 #include "client/env/libs/crypt/helpers/sha3.hpp"
 
 #include <Windows.h>
 
+#include <bcrypt.h>
 #include <lapi.h>
 #include <ltable.h>
 #include <wincrypt.h>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Bcrypt.lib")
 
 namespace sha_detail
 {
@@ -614,45 +616,286 @@ inline int generatekey(lua_State* L)
     return generatebytes(L);
 }
 
+enum class AesMode
+{
+    CBC,
+    ECB,
+    CTR,
+    CFB,
+    OFB,
+    GCM,
+    Unknown
+};
+
+inline AesMode parse_aes_mode(const char* mode)
+{
+    if (!mode || !mode[0])
+        return AesMode::CBC;
+    if (_strnicmp(mode, "AES-", 4) == 0 || _strnicmp(mode, "AES_", 4) == 0)
+        mode += 4;
+    if (_stricmp(mode, "CBC") == 0)
+        return AesMode::CBC;
+    if (_stricmp(mode, "ECB") == 0)
+        return AesMode::ECB;
+    if (_stricmp(mode, "CTR") == 0)
+        return AesMode::CTR;
+    if (_stricmp(mode, "CFB") == 0)
+        return AesMode::CFB;
+    if (_stricmp(mode, "OFB") == 0)
+        return AesMode::OFB;
+    if (_stricmp(mode, "GCM") == 0)
+        return AesMode::GCM;
+    return AesMode::Unknown;
+}
+
+inline bool bcrypt_aes_ecb_block(BCRYPT_KEY_HANDLE hKey, const uint8_t in[16], uint8_t out[16])
+{
+    ULONG cbResult = 0;
+    uint8_t tmp[16];
+    memcpy(tmp, in, 16);
+    NTSTATUS st = BCryptEncrypt(hKey, tmp, 16, nullptr, nullptr, 0, out, 16, &cbResult, 0);
+    return BCRYPT_SUCCESS(st) && cbResult == 16;
+}
+
+inline bool aes_crypt_bcrypt(AesMode mode, std::string& data, const std::string& key, const std::string& iv,
+                             bool encrypting)
+{
+    if (key.size() != 16 && key.size() != 24 && key.size() != 32)
+        return false;
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0)))
+        return false;
+
+    auto cleanup = [&]()
+    {
+        if (hKey)
+            BCryptDestroyKey(hKey);
+        if (hAlg)
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+    };
+
+    const wchar_t* chainMode = BCRYPT_CHAIN_MODE_ECB;
+    if (mode == AesMode::CBC)
+        chainMode = BCRYPT_CHAIN_MODE_CBC;
+    else if (mode == AesMode::GCM)
+        chainMode = BCRYPT_CHAIN_MODE_GCM;
+
+    if (!BCRYPT_SUCCESS(BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE,
+                                          reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(chainMode)),
+                                          static_cast<ULONG>((wcslen(chainMode) + 1) * sizeof(wchar_t)), 0)))
+    {
+        cleanup();
+        return false;
+    }
+
+    if (!BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(
+            hAlg, &hKey, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
+            static_cast<ULONG>(key.size()), 0)))
+    {
+        cleanup();
+        return false;
+    }
+
+    bool ok = false;
+    if (mode == AesMode::CBC || mode == AesMode::ECB)
+    {
+        std::vector<uint8_t> ivBuf;
+        PUCHAR pIv = nullptr;
+        ULONG cbIv = 0;
+        if (mode == AesMode::CBC)
+        {
+            if (iv.size() < 16)
+            {
+                cleanup();
+                return false;
+            }
+            ivBuf.assign(iv.begin(), iv.begin() + 16);
+            pIv = ivBuf.data();
+            cbIv = 16;
+        }
+
+        ULONG cbResult = 0;
+        std::vector<uint8_t> out(data.size() + 32);
+        NTSTATUS st = 0;
+        if (encrypting)
+        {
+            st = BCryptEncrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                               static_cast<ULONG>(data.size()), nullptr, pIv, cbIv, out.data(),
+                               static_cast<ULONG>(out.size()), &cbResult, BCRYPT_BLOCK_PADDING);
+        }
+        else
+        {
+            st = BCryptDecrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                               static_cast<ULONG>(data.size()), nullptr, pIv, cbIv, out.data(),
+                               static_cast<ULONG>(out.size()), &cbResult, BCRYPT_BLOCK_PADDING);
+        }
+        ok = BCRYPT_SUCCESS(st);
+        if (ok)
+            data.assign(reinterpret_cast<const char*>(out.data()), cbResult);
+    }
+    else if (mode == AesMode::GCM)
+    {
+        // Standard AES-GCM uses a 12-byte nonce and a 16-byte authentication tag appended to ciphertext.
+        if (iv.size() < 12)
+        {
+            cleanup();
+            return false;
+        }
+        const ULONG nonceLen = (iv.size() >= 12) ? 12 : static_cast<ULONG>(iv.size());
+        uint8_t tag[16] = {};
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+        BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+        authInfo.pbNonce = reinterpret_cast<PUCHAR>(const_cast<char*>(iv.data()));
+        authInfo.cbNonce = nonceLen;
+        authInfo.pbTag = tag;
+        authInfo.cbTag = sizeof(tag);
+
+        if (encrypting)
+        {
+            std::vector<uint8_t> out(data.size());
+            ULONG cbResult = 0;
+            NTSTATUS st = BCryptEncrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                                        static_cast<ULONG>(data.size()), &authInfo, nullptr, 0,
+                                        out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult,
+                                        0);
+            ok = BCRYPT_SUCCESS(st);
+            if (ok)
+            {
+                std::string combined;
+                combined.reserve(cbResult + sizeof(tag));
+                if (cbResult > 0)
+                    combined.append(reinterpret_cast<const char*>(out.data()), cbResult);
+                combined.append(reinterpret_cast<const char*>(tag), sizeof(tag));
+                data = std::move(combined);
+            }
+        }
+        else
+        {
+            if (data.size() < sizeof(tag))
+            {
+                cleanup();
+                return false;
+            }
+            const size_t ctLen = data.size() - sizeof(tag);
+            memcpy(tag, data.data() + ctLen, sizeof(tag));
+            std::vector<uint8_t> out(ctLen);
+            ULONG cbResult = 0;
+            NTSTATUS st = BCryptDecrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                                        static_cast<ULONG>(ctLen), &authInfo, nullptr, 0,
+                                        out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult,
+                                        0);
+            ok = BCRYPT_SUCCESS(st);
+            if (ok)
+                data.assign(reinterpret_cast<const char*>(out.data()), cbResult);
+        }
+    }
+    else if (mode == AesMode::CTR || mode == AesMode::CFB || mode == AesMode::OFB)
+    {
+        uint8_t state[16] = {};
+        const size_t copyLen = (std::min)(iv.size(), size_t(16));
+        if (copyLen == 0)
+        {
+            cleanup();
+            return false;
+        }
+        memcpy(state, iv.data(), copyLen);
+
+        ok = true;
+        uint8_t ks[16] = {};
+        for (size_t offset = 0; offset < data.size(); offset += 16)
+        {
+            if (!bcrypt_aes_ecb_block(hKey, state, ks))
+            {
+                ok = false;
+                break;
+            }
+            const size_t blockLen = (std::min)(size_t(16), data.size() - offset);
+            if (mode == AesMode::CTR)
+            {
+                for (size_t i = 0; i < blockLen; ++i)
+                    data[offset + i] = static_cast<char>(static_cast<uint8_t>(data[offset + i]) ^ ks[i]);
+                for (int i = 15; i >= 0; --i)
+                {
+                    if (++state[i] != 0)
+                        break;
+                }
+            }
+            else if (mode == AesMode::OFB)
+            {
+                for (size_t i = 0; i < blockLen; ++i)
+                    data[offset + i] = static_cast<char>(static_cast<uint8_t>(data[offset + i]) ^ ks[i]);
+                memcpy(state, ks, 16);
+            }
+            else // CFB-128
+            {
+                uint8_t nextState[16] = {};
+                for (size_t i = 0; i < blockLen; ++i)
+                {
+                    const uint8_t inByte = static_cast<uint8_t>(data[offset + i]);
+                    const uint8_t outByte = inByte ^ ks[i];
+                    data[offset + i] = static_cast<char>(outByte);
+                    nextState[i] = encrypting ? outByte : inByte;
+                }
+                memcpy(state, nextState, 16);
+            }
+        }
+    }
+
+    cleanup();
+    return ok;
+}
+
 inline int crypt_encrypt(lua_State* L)
 {
     size_t dataLength = 0, keyLength = 0;
     const char* rawData = luaL_checklstring(L, 1, &dataLength);
     const char* encodedKey = luaL_checklstring(L, 2, &keyLength);
-    const char* mode = luaL_optstring(L, 4, ("CBC"));
-    const bool useCtr = _stricmp(mode, ("CTR")) == 0;
-    if (!useCtr && _stricmp(mode, ("CBC")) != 0)
-        luaL_argerror(L, 4, ("only CBC and CTR modes are supported"));
+    const char* modeStr = luaL_optstring(L, 4, ("CBC"));
+    const AesMode mode = parse_aes_mode(modeStr);
+    if (mode == AesMode::Unknown)
+        luaL_argerror(L, 4, ("unsupported cipher mode"));
 
     std::string key;
-    if (!base64_decode_string(std::string(encodedKey, keyLength), key) || key.size() != 32)
-        luaL_argerror(L, 2, ("key must be a base64 encoded 256-bit key"));
+    if (!base64_decode_string(std::string(encodedKey, keyLength), key) ||
+        (key.size() != 16 && key.size() != 24 && key.size() != 32))
+        luaL_argerror(L, 2, ("key must be a base64 encoded AES key"));
 
+    const size_t defaultIvLen = (mode == AesMode::GCM) ? 12 : 16;
     std::string iv;
     if (lua_isnoneornil(L, 3))
     {
-        if (!random_bytes(iv, 16))
+        if (!random_bytes(iv, defaultIvLen))
             luaL_error(L, ("failed to generate an IV"));
     }
     else
     {
         size_t ivLength = 0;
         const char* encodedIv = luaL_checklstring(L, 3, &ivLength);
-        if (!base64_decode_string(std::string(encodedIv, ivLength), iv) || iv.size() < 16)
-            luaL_argerror(L, 3, ("IV must contain at least 16 decoded bytes"));
+        if (!base64_decode_string(std::string(encodedIv, ivLength), iv))
+            luaL_argerror(L, 3, ("IV is not valid base64"));
+        if (mode != AesMode::ECB && iv.size() < (mode == AesMode::GCM ? 12 : 16))
+        {
+            if (mode == AesMode::CTR || mode == AesMode::CFB || mode == AesMode::OFB)
+            {
+                if (iv.empty())
+                    luaL_argerror(L, 3, ("IV cannot be empty"));
+            }
+            else
+            {
+                luaL_argerror(L, 3, ("IV is too short for the selected mode"));
+            }
+        }
     }
 
     std::string encrypted(rawData, dataLength);
-    if (useCtr)
-    {
-        if (!aes_ctr_crypt(encrypted, key, iv))
-            luaL_error(L, ("AES-CTR encryption failed"));
-    }
-    else if (!aes_cbc_crypt(encrypted, key, iv, true))
-        luaL_error(L, ("AES-CBC encryption failed"));
+    if (!aes_crypt_bcrypt(mode, encrypted, key, iv, true))
+        luaL_error(L, ("AES encryption failed"));
+
     const std::string encoded =
         base64_encode_bytes(reinterpret_cast<const uint8_t*>(encrypted.data()), encrypted.size());
-    const std::string encodedIv = base64_encode_bytes(reinterpret_cast<const uint8_t*>(iv.data()), 16);
+    const std::string encodedIv = base64_encode_bytes(reinterpret_cast<const uint8_t*>(iv.data()), iv.size());
     lua_pushlstring(L, encoded.data(), encoded.size());
     lua_pushlstring(L, encodedIv.data(), encodedIv.size());
     return 2;
@@ -663,26 +906,34 @@ inline int crypt_decrypt(lua_State* L)
     size_t encryptedLength = 0, keyLength = 0, ivLength = 0;
     const char* encodedData = luaL_checklstring(L, 1, &encryptedLength);
     const char* encodedKey = luaL_checklstring(L, 2, &keyLength);
-    const char* encodedIv = luaL_checklstring(L, 3, &ivLength);
-    const char* mode = luaL_optstring(L, 4, ("CBC"));
-    const bool useCtr = _stricmp(mode, ("CTR")) == 0;
-    if (!useCtr && _stricmp(mode, ("CBC")) != 0)
-        luaL_argerror(L, 4, ("only CBC and CTR modes are supported"));
+    const char* modeStr = luaL_optstring(L, 4, ("CBC"));
+    const AesMode mode = parse_aes_mode(modeStr);
+    if (mode == AesMode::Unknown)
+        luaL_argerror(L, 4, ("unsupported cipher mode"));
 
     std::string encrypted, key, iv;
     if (!base64_decode_string(std::string(encodedData, encryptedLength), encrypted))
         luaL_argerror(L, 1, ("encrypted data is not valid base64"));
-    if (!base64_decode_string(std::string(encodedKey, keyLength), key) || key.size() != 32)
-        luaL_argerror(L, 2, ("key must be a base64 encoded 256-bit key"));
-    if (!base64_decode_string(std::string(encodedIv, ivLength), iv) || iv.size() < 16)
-        luaL_argerror(L, 3, ("IV must contain at least 16 decoded bytes"));
-    if (useCtr)
+    if (!base64_decode_string(std::string(encodedKey, keyLength), key) ||
+        (key.size() != 16 && key.size() != 24 && key.size() != 32))
+        luaL_argerror(L, 2, ("key must be a base64 encoded AES key"));
+
+    if (!lua_isnoneornil(L, 3))
     {
-        if (!aes_ctr_crypt(encrypted, key, iv))
-            luaL_error(L, ("AES-CTR decryption failed"));
+        const char* encodedIv = luaL_checklstring(L, 3, &ivLength);
+        if (ivLength > 0 && !base64_decode_string(std::string(encodedIv, ivLength), iv))
+            luaL_argerror(L, 3, ("IV is not valid base64"));
     }
-    else if (!aes_cbc_crypt(encrypted, key, iv, false))
-        luaL_error(L, ("AES-CBC decryption failed"));
+
+    if (mode != AesMode::ECB)
+    {
+        const size_t minIv = (mode == AesMode::GCM) ? 12 : ((mode == AesMode::CBC) ? 16 : 1);
+        if (iv.size() < minIv)
+            luaL_argerror(L, 3, ("IV is too short for the selected mode"));
+    }
+
+    if (!aes_crypt_bcrypt(mode, encrypted, key, iv, false))
+        luaL_error(L, ("AES decryption failed"));
     lua_pushlstring(L, encrypted.data(), encrypted.size());
     return 1;
 }

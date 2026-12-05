@@ -54,12 +54,6 @@ bool ResolvePath(lua_State* L, int idx, wchar_t* out, DWORD outSize, const char*
     while (end > root + 2 && (*(end - 1) == L'\\' || *(end - 1) == L'/'))
         *--end = L'\0';
 
-    if (idx > lua_gettop(L) || lua_isnil(L, idx))
-    {
-        wcscpy_s(out, outSize, root);
-        return true;
-    }
-
     size_t len = 0;
     const char* raw = luaL_checklstring(L, idx, &len);
     if (!raw || len == 0)
@@ -968,7 +962,7 @@ int dofile(lua_State* L)
     // forward every value the chunk returns; passing 0 here dropped them
     // and made dofile() report nil for any file that returned something.
     if (loadfile(L) != 1)
-        return 2;
+        lua_error(L);
 
     // loadfile leaves exactly the chunk on the stack; run it and return
     // only the call's results, not the stack below the chunk.
@@ -989,14 +983,33 @@ static int PublishCustomAsset(lua_State* L, const wchar_t* path)
     if (!std::filesystem::exists(assetDir))
         std::filesystem::create_directories(assetDir);
 
+    // Hash file contents so updating a file produces a distinct rbxasset URL
+    // instead of serving Roblox's cached version of the old content.
+    uint64_t hash = 14695981039346656037ULL;
+    char* fileData = nullptr;
+    size_t fileLen = 0;
+    if (FileIO(path, &fileData, &fileLen, nullptr, 0, false))
+    {
+        for (size_t i = 0; i < fileLen; ++i)
+        {
+            hash ^= static_cast<uint8_t>(fileData[i]);
+            hash *= 1099511628211ULL;
+        }
+        HeapFree(GetProcessHeap(), 0, fileData);
+    }
+    char hashHex[20]{};
+    snprintf(hashHex, sizeof(hashHex), "%016llx", static_cast<unsigned long long>(hash));
+
     std::filesystem::path src(path);
-    auto dest = assetDir / src.filename();
+    std::string hashedName = src.stem().string() + "_" + hashHex + src.extension().string();
+    auto dest = assetDir / hashedName;
     std::error_code ec;
-    std::filesystem::copy_file(src, dest, std::filesystem::copy_options::update_existing, ec);
+    if (!std::filesystem::exists(dest, ec))
+        std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec)
         return Err(L, ("failed to copy asset"));
 
-    lua_pushstring(L, (std::string(("rbxasset://")) + randomFolder + ("/") + src.filename().string()).c_str());
+    lua_pushstring(L, (std::string(("rbxasset://")) + randomFolder + ("/") + hashedName).c_str());
     return 1;
 }
 

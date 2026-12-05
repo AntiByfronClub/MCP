@@ -31,8 +31,7 @@ static inline void luaL_trimstack(lua_State* L, int n)
 
 int invalidate(lua_State* L)
 {
-
-    luaL_checktype(L, 1, LUA_TUSERDATA);
+    HelpFunc::ValidateInstance(L, 1);
 
     const auto rawUserdata = *static_cast<void**>(lua_touserdata(L, 1));
 
@@ -48,9 +47,8 @@ int invalidate(lua_State* L)
 
 int replace(lua_State* L)
 {
-
-    luaL_checktype(L, 1, LUA_TUSERDATA);
-    luaL_checktype(L, 2, LUA_TUSERDATA);
+    HelpFunc::ValidateInstance(L, 1);
+    HelpFunc::ValidateInstance(L, 2);
 
     const auto rawUserdata = *static_cast<void**>(lua_touserdata(L, 1));
 
@@ -66,8 +64,7 @@ int replace(lua_State* L)
 
 int iscached(lua_State* L)
 {
-
-    luaL_checktype(L, 1, LUA_TUSERDATA);
+    HelpFunc::ValidateInstance(L, 1);
 
     const auto rawUserdata = *static_cast<void**>(lua_touserdata(L, 1));
 
@@ -95,9 +92,8 @@ int getreg(lua_State* L)
 
 int compareinstances(lua_State* L)
 {
-
-    luaL_checktype(L, 1, LUA_TUSERDATA);
-    luaL_checktype(L, 2, LUA_TUSERDATA);
+    HelpFunc::ValidateInstance(L, 1);
+    HelpFunc::ValidateInstance(L, 2);
 
     uintptr_t instance_one = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, 1));
     uintptr_t instance_two = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, 2));

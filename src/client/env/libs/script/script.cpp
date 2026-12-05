@@ -2131,6 +2131,9 @@ inline int filtergc(lua_State* L)
 
     const char* filterType = luaL_checkstring(L, 1);
 
+    if (!lua_isnoneornil(L, filterOptions))
+        luaL_checktype(L, filterOptions, LUA_TTABLE);
+
     lua_newtable(L);
     const int matchesIndex = lua_gettop(L);
     int matchCount = 0;
@@ -2199,6 +2202,8 @@ inline int filtergc(lua_State* L)
         int wantProtoCount = 0;
         bool hasParamCount = false;
         int wantParamCount = 0;
+        bool hasUpvalueCount = false;
+        int wantUpvalueCount = 0;
         bool hasIsVariadic = false, wantVariadic = false;
         int scriptIdx = 0, constantsIdx = 0, upvaluesIdx = 0;
         const char* requiredHash = nullptr;
@@ -2232,6 +2237,14 @@ inline int filtergc(lua_State* L)
             {
                 hasParamCount = true;
                 wantParamCount = static_cast<int>(lua_tointeger(L, -1));
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "UpvalueCount");
+            if (lua_isnumber(L, -1))
+            {
+                hasUpvalueCount = true;
+                wantUpvalueCount = static_cast<int>(lua_tointeger(L, -1));
             }
             lua_pop(L, 1);
 
@@ -2298,6 +2311,8 @@ inline int filtergc(lua_State* L)
             else if (isCClosure && requiresLClosure)
                 passed = false;
             else if (ignoreExecutor && Closures::IsExecutorClosure(currentClosure))
+                passed = false;
+            else if (hasUpvalueCount && currentClosure->nupvalues != wantUpvalueCount)
                 passed = false;
 
             if (passed && !isCClosure && currentClosure->l.p)
