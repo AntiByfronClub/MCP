@@ -412,11 +412,14 @@ void EndNamecallFrame(lua_State* L)
 int DispatchContinuation(lua_State* L, int status)
 {
     EndNamecallFrame(L);
+    if (status != LUA_OK)
+        lua_error(L);
     return lua_gettop(L);
 }
 
 static inline int call_referenced_function(lua_State* L, int ref)
 {
+    lua_checkstack(L, 2);
     lua_getref(L, ref);
     if (!lua_isfunction(L, -1))
     {
@@ -1293,23 +1296,6 @@ int newcclosure(lua_State* L)
     ensure_debug_info_hook(L);
     ensure_debug_traceback_hook(L);
     HideClosure(L, closure);
-
-    for (auto& pair : NewCClosureRefs)
-    {
-        if (!pair.second.Reusable)
-            continue;
-
-        lua_getref(L, pair.second.FunctionRef);
-        bool same = lua_isfunction(L, -1) && clvalue(index2addr(L, -1)) == closure;
-        lua_pop(L, 1);
-
-        if (same)
-        {
-
-            push_closure(L, pair.first);
-            return 1;
-        }
-    }
 
     const char* debugname = lua_isstring(L, 2) ? lua_tostring(L, 2) : ("newcclosure");
 

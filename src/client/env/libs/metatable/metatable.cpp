@@ -193,7 +193,7 @@ inline int hookmetamethod(lua_State* L)
     int old_method = lua_gettop(L);
     Closure* target = clvalue(luaA_toobject(L, old_method));
 
-    if (strcmp(metamethod, "__namecall") == 0)
+    if (strcmp(metamethod, "__namecall") == 0 && lua_isuserdata(L, 1))
     {
         const int wasReadOnly = lua_getreadonly(L, mt_idx);
         lua_setreadonly(L, mt_idx, 0);
