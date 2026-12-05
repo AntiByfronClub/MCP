@@ -1,7 +1,9 @@
 #include "client/env/libs/script/helpers/core_anchors.hpp"
 
 #include "core/globals.hpp"
+#include "core/roblox/offsets/update.hpp"
 
+#include <Windows.h>
 #include <lualib.h>
 
 namespace Script
@@ -19,7 +21,7 @@ void CaptureCoreAnchors(lua_State* L, CoreAnchors& anchors)
 
     cached = {};
     const int top = lua_gettop(L);
-    auto capture = [&](const char* name, int& slot)
+    auto capture = [&](const char* name, int& slot, uintptr_t& ptrSlot)
     {
         lua_settop(L, top);
         lua_getglobal(L, ("game"));
@@ -27,11 +29,15 @@ void CaptureCoreAnchors(lua_State* L, CoreAnchors& anchors)
         lua_pushvalue(L, -2);
         lua_pushstring(L, name);
         if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isuserdata(L, -1))
+        {
+            if (lua_objlen(L, -1) >= sizeof(uintptr_t))
+                ptrSlot = *reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1));
             slot = lua_ref(L, -1);
+        }
         lua_settop(L, top);
     };
-    capture(("CoreGui"), cached.GuiRef);
-    capture(("CorePackages"), cached.PackagesRef);
+    capture(("CoreGui"), cached.GuiRef, cached.GuiPtr);
+    capture(("CorePackages"), cached.PackagesRef, cached.PackagesPtr);
     cachedGen = gen;
     anchors = cached;
 }
@@ -64,10 +70,38 @@ void AppendCoreScripts(lua_State* L, int resultIndex, int& count)
     lua_settop(L, top);
 }
 
+bool ScriptUnderCorePtr(uintptr_t instAddr, const CoreAnchors& anchors) noexcept
+{
+    if (!instAddr || (!anchors.GuiPtr && !anchors.PackagesPtr))
+        return false;
+
+    __try
+    {
+        uintptr_t cur = instAddr;
+        for (int depth = 0; depth < 64 && cur >= 0x10000 && cur <= 0x7FFFFFFFFFFFULL; ++depth)
+        {
+            if (cur == anchors.GuiPtr || cur == anchors.PackagesPtr)
+                return true;
+            cur = *reinterpret_cast<const uintptr_t*>(cur + Offsets::Instance::Parent);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return false;
+}
+
 bool ScriptUnderCore(lua_State* L, int idx, const CoreAnchors& anchors)
 {
     if (anchors.GuiRef == LUA_NOREF && anchors.PackagesRef == LUA_NOREF)
         return false;
+
+    if ((anchors.GuiPtr || anchors.PackagesPtr) && lua_isuserdata(L, idx) && lua_objlen(L, idx) >= sizeof(uintptr_t))
+    {
+        const uintptr_t instAddr = *reinterpret_cast<const uintptr_t*>(lua_touserdata(L, idx));
+        if (instAddr)
+            return ScriptUnderCorePtr(instAddr, anchors);
+    }
 
     idx = lua_absindex(L, idx);
     const int top = lua_gettop(L);

@@ -548,6 +548,43 @@ bool IsModuleScriptValue(lua_State* L, int index)
     return isModule;
 }
 
+static bool ReadInstanceClassName(uintptr_t instanceAddr, char* out, size_t outSize) noexcept
+{
+    if (!instanceAddr || !out || outSize < 2 || instanceAddr < 0x10000 || instanceAddr > 0x7FFFFFFFFFFFULL)
+        return false;
+
+    __try
+    {
+        const uintptr_t classDesc =
+            *reinterpret_cast<const uintptr_t*>(instanceAddr + Offsets::Instance::ClassDescriptor);
+        if (classDesc < 0x10000 || classDesc > 0x7FFFFFFFFFFFULL)
+            return false;
+
+        auto tryReadStdString = [&](uintptr_t strAddr) -> bool
+        {
+            if (strAddr < 0x10000 || strAddr > 0x7FFFFFFFFFFFULL)
+                return false;
+            const size_t length = *reinterpret_cast<const size_t*>(strAddr + 0x10);
+            const size_t capacity = *reinterpret_cast<const size_t*>(strAddr + 0x18);
+            if (length == 0 || length >= outSize || capacity < length)
+                return false;
+            const uintptr_t dataAddr = (capacity >= 16) ? *reinterpret_cast<const uintptr_t*>(strAddr) : strAddr;
+            if (dataAddr < 0x10000 || dataAddr > 0x7FFFFFFFFFFFULL)
+                return false;
+            memcpy(out, reinterpret_cast<const void*>(dataAddr), length);
+            out[length] = '\0';
+            return out[0] != '\0';
+        };
+
+        const uintptr_t namePtr = *reinterpret_cast<const uintptr_t*>(classDesc + Offsets::Instance::ClassName);
+        return tryReadStdString(namePtr) || tryReadStdString(classDesc + Offsets::Instance::ClassName);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return false;
+}
+
 static bool IsModuleScriptLoaded(uintptr_t scriptAddr) noexcept
 {
     if (!scriptAddr)
@@ -627,13 +664,22 @@ int getloadedmodules(lua_State* L)
                               const uintptr_t script_addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(cL, -1));
                               if (script_addr && !c->seenScripts.count(script_addr))
                               {
-                                  lua_getfield(cL, -1, ("ClassName"));
-                                  const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
-                                  const bool isModule = className && strcmp(className, ("ModuleScript")) == 0;
-                                  lua_pop(cL, 1);
+                                  char classBuf[64];
+                                  bool isModule = false;
+                                  if (ReadInstanceClassName(script_addr, classBuf, sizeof(classBuf)))
+                                  {
+                                      isModule = strcmp(classBuf, ("ModuleScript")) == 0;
+                                  }
+                                  else
+                                  {
+                                      lua_getfield(cL, -1, ("ClassName"));
+                                      const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
+                                      isModule = className && strcmp(className, ("ModuleScript")) == 0;
+                                      lua_pop(cL, 1);
+                                  }
 
                                   if (isModule && IsModuleScriptLoaded(script_addr) &&
-                                      (c->includeCore || !ScriptUnderCore(cL, lua_gettop(cL), c->anchors)))
+                                      (c->includeCore || !ScriptUnderCorePtr(script_addr, c->anchors)))
                                   {
                                       c->seenScripts.insert(script_addr);
                                       lua_rawseti(cL, -2, ++c->itemsFound);
@@ -667,12 +713,21 @@ int getloadedmodules(lua_State* L)
                               uintptr_t script_addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(cL, -1));
                               if (c->seenScripts.insert(script_addr).second)
                               {
-                                  lua_getfield(cL, -1, ("ClassName"));
-                                  const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
-                                  const bool isModule = className && strcmp(className, ("ModuleScript")) == 0;
-                                  lua_pop(cL, 1);
+                                  char classBuf[64];
+                                  bool isModule = false;
+                                  if (ReadInstanceClassName(script_addr, classBuf, sizeof(classBuf)))
+                                  {
+                                      isModule = strcmp(classBuf, ("ModuleScript")) == 0;
+                                  }
+                                  else
+                                  {
+                                      lua_getfield(cL, -1, ("ClassName"));
+                                      const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
+                                      isModule = className && strcmp(className, ("ModuleScript")) == 0;
+                                      lua_pop(cL, 1);
+                                  }
 
-                                  if (isModule && (c->includeCore || !ScriptUnderCore(cL, lua_gettop(cL), c->anchors)))
+                                  if (isModule && (c->includeCore || !ScriptUnderCorePtr(script_addr, c->anchors)))
                                   {
                                       lua_rawseti(cL, -4, ++c->itemsFound);
                                       lua_pop(cL, 2);
@@ -725,13 +780,29 @@ __forceinline int getscripts(lua_State* L)
                 gCtx->L->top++;
                 if (!strcmp(luaL_typename(gCtx->L, -1), ("Instance")))
                 {
-                    lua_getfield(gCtx->L, -1, ("ClassName"));
-                    const char* cls = lua_isstring(gCtx->L, -1) ? lua_tolstring(gCtx->L, -1, 0) : nullptr;
+                    const uintptr_t instAddr = lua_objlen(gCtx->L, -1) >= sizeof(uintptr_t)
+                                                   ? *reinterpret_cast<const uintptr_t*>(lua_touserdata(gCtx->L, -1))
+                                                   : 0;
+                    char classBuf[64];
+                    const char* cls = nullptr;
+                    bool poppedCls = false;
+                    if (ReadInstanceClassName(instAddr, classBuf, sizeof(classBuf)))
+                    {
+                        cls = classBuf;
+                        poppedCls = true;
+                    }
+                    else
+                    {
+                        lua_getfield(gCtx->L, -1, ("ClassName"));
+                        cls = lua_isstring(gCtx->L, -1) ? lua_tolstring(gCtx->L, -1, 0) : nullptr;
+                    }
+
                     if (cls && (!strcmp(cls, ("LocalScript")) || !strcmp(cls, ("ModuleScript")) ||
                                 !strcmp(cls, ("CoreScript"))))
                     {
-                        lua_pop(gCtx->L, 1);
-                        if (gCtx->includeCore || !ScriptUnderCore(gCtx->L, lua_gettop(gCtx->L), gCtx->anchors))
+                        if (!poppedCls)
+                            lua_pop(gCtx->L, 1);
+                        if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
                         {
                             gCtx->n++;
                             lua_rawseti(gCtx->L, -2, gCtx->n);
@@ -743,7 +814,8 @@ __forceinline int getscripts(lua_State* L)
                     }
                     else if (cls && !strcmp(cls, ("Script")))
                     {
-                        lua_pop(gCtx->L, 1);
+                        if (!poppedCls)
+                            lua_pop(gCtx->L, 1);
                         lua_getfield(gCtx->L, -1, ("RunContext"));
                         if (lua_isuserdata(gCtx->L, -1) || lua_isstring(gCtx->L, -1))
                         {
@@ -753,7 +825,7 @@ __forceinline int getscripts(lua_State* L)
                             if (runContext && !strcmp(runContext, ("Client")))
                             {
                                 lua_pop(gCtx->L, 1);
-                                if (gCtx->includeCore || !ScriptUnderCore(gCtx->L, lua_gettop(gCtx->L), gCtx->anchors))
+                                if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
                                 {
                                     gCtx->n++;
                                     lua_rawseti(gCtx->L, -2, gCtx->n);
@@ -775,7 +847,7 @@ __forceinline int getscripts(lua_State* L)
                     }
                     else
                     {
-                        lua_pop(gCtx->L, 2);
+                        lua_pop(gCtx->L, poppedCls ? 1 : 2);
                     }
                 }
                 else
