@@ -526,13 +526,14 @@ static inline int call_referenced_function(lua_State* L, int ref)
             const char* err = lua_tolstring(L, -1, &len);
             size_t strippedLen = 0;
             const char* stripped = strip_error_location(err, len, strippedLen);
+            const bool hadLocation = (stripped != err);
             Closure* cur = curr_func(L);
             const bool isNewCC = cur && cur->isC && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
             if (isNewCC)
             {
                 lua_pushlstring(L, stripped, strippedLen);
             }
-            else
+            else if (hadLocation)
             {
                 luaL_where(L, 1);
                 lua_pushlstring(L, stripped, strippedLen);

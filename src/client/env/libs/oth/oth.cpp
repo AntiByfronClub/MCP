@@ -42,6 +42,8 @@ struct TrampolineCallState
     Closure* callback = nullptr;
     LuaTable* savedCallbackEnv = nullptr;
     bool restoreCallbackEnv = false;
+    LuaTable* savedThreadGt = nullptr;
+    bool restoreThreadGt = false;
     int scriptEnvRef = LUA_NOREF;
     bool changedIdentity = false;
     int oldIdentity = 0;
@@ -96,6 +98,12 @@ static void CleanupTrampolineCallState(lua_State* L, TrampolineCallState& st)
         st.callback->env = st.savedCallbackEnv;
         if (st.savedCallbackEnv)
             luaC_objbarrier(L, st.callback, st.savedCallbackEnv);
+    }
+    if (st.restoreThreadGt && st.execThread)
+    {
+        st.execThread->gt = st.savedThreadGt;
+        if (st.savedThreadGt)
+            luaC_objbarrier(st.execThread, st.execThread, st.savedThreadGt);
     }
     if (st.changedIdentity && st.identityThread && st.identityThread->userdata)
     {
@@ -1025,7 +1033,7 @@ int tc(lua_State* L)
     }
 
     st.identityThread = targetThread ? targetThread : L;
-    if (hasIdentityOpt && st.identityThread->userdata)
+    if (hasIdentityOpt && !targetThread && st.identityThread->userdata)
     {
         st.oldIdentity = st.identityThread->userdata->Identity;
         st.oldIdentityCaps = st.identityThread->userdata->Capabilities;
@@ -1047,6 +1055,7 @@ int tc(lua_State* L)
         }
     }
 
+    st.execThread = targetThread ? targetThread : L;
     st.callback = clvalue(luaA_toobject(L, 1));
     st.savedCallbackEnv = st.callback ? st.callback->env : nullptr;
     if (hasCustomEnv && top >= 3 && lua_istable(L, 3))
@@ -1054,15 +1063,24 @@ int tc(lua_State* L)
         lua_rawgetfield(L, 3, "env");
         if (lua_istable(L, -1))
         {
+            LuaTable* customEnvTbl = hvalue(luaA_toobject(L, -1));
             lua_setfenv(L, 1);
             st.restoreCallbackEnv = true;
+            if (st.execThread && customEnvTbl)
+            {
+                st.savedThreadGt = st.execThread->gt;
+                st.execThread->gt = customEnvTbl;
+                luaC_objbarrier(st.execThread, st.execThread, customEnvTbl);
+                st.restoreThreadGt = true;
+            }
         }
         else
             lua_pop(L, 1);
     }
 
     if (!hasCustomEnv && st.callback &&
-        (scriptOptRef != LUA_NOREF || (targetThread && targetThread->userdata && !targetThread->userdata->Script.expired())))
+        ((!targetThread && scriptOptRef != LUA_NOREF) ||
+         (targetThread && targetThread->userdata && !targetThread->userdata->Script.expired())))
     {
         lua_rawcheckstack(L, 5);
         lua_newtable(L);

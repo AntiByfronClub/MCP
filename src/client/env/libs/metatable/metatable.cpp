@@ -218,9 +218,12 @@ static int NamecallWrapperCall(lua_State* L)
             const char* err = lua_tolstring(L, -1, &len);
             size_t strippedLen = 0;
             const char* stripped = strip_error_location(err, len, strippedLen);
-            luaL_where(L, 1);
-            lua_pushlstring(L, stripped, strippedLen);
-            lua_concat(L, 2);
+            if (stripped != err)
+            {
+                luaL_where(L, 1);
+                lua_pushlstring(L, stripped, strippedLen);
+                lua_concat(L, 2);
+            }
         }
         lua_error(L);
     }
@@ -276,8 +279,6 @@ inline int hookmetamethod(lua_State* L)
             lua_pushvalue(L, 3);
             lua_pushvalue(L, old_method);
             lua_pushcclosurek(L, NamecallWrapperCall, nullptr, 2, Closures::DispatchContinuation);
-            Closure* wrapper = clvalue(luaA_toobject(L, -1));
-            Closures::HideClosure(L, wrapper);
             lua_rawsetfield(L, mt_idx, "__namecall");
         }
 
