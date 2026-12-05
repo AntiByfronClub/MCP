@@ -412,10 +412,14 @@ int getgenv(lua_State* L)
     lua_pushvalue(L, LUA_GLOBALSINDEX);
     return 1;
 }
+#ifndef ORION_VERSION
+#define ORION_VERSION "1.0.0"
+#endif
+
 int identifyexecutor(lua_State* L)
 {
     lua_pushstring(L, ("Orion"));
-    lua_pushstring(L, ("1.0.0"));
+    lua_pushstring(L, (ORION_VERSION));
     return 2;
 }
 int getexecutorname(lua_State* L)
@@ -956,7 +960,7 @@ int getfflagtype(lua_State* L)
 }
 int getexecutorversion(lua_State* L)
 {
-    lua_pushstring(L, "1.0.0");
+    lua_pushstring(L, ORION_VERSION);
     return 1;
 }
 int get_process_identifier(lua_State* L)
@@ -1142,7 +1146,8 @@ int decompile(lua_State* L)
     {
         return Yielding::YieldExecution(
             L,
-            [bytecode = std::move(bytecode), scriptName = std::move(scriptName), start]() -> std::function<int(lua_State*)>
+            [bytecode = std::move(bytecode), scriptName = std::move(scriptName),
+             start]() -> std::function<int(lua_State*)>
             {
                 int status = 0;
                 std::string source = Tovek::Request(bytecode, scriptName, status);
