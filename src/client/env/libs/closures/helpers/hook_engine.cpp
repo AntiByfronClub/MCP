@@ -560,7 +560,15 @@ static const char* strip_error_location(const char* msg, size_t len, size_t& out
     return msg;
 }
 
-static inline int call_referenced_function(lua_State* L, int ref)
+static thread_local int t_inBuiltinPcall = 0;
+
+struct BuiltinPcallDepthGuard
+{
+    BuiltinPcallDepthGuard() { ++t_inBuiltinPcall; }
+    ~BuiltinPcallDepthGuard() { --t_inBuiltinPcall; }
+};
+
+static inline int call_referenced_function(lua_State* L, int ref, bool allowBuiltinPcall = true)
 {
     lua_checkstack(L, 3);
     lua_getref(L, ref);
@@ -571,7 +579,7 @@ static inline int call_referenced_function(lua_State* L, int ref)
 
     lua_insert(L, 1);
 
-    Closure* pcallCl = L->global ? L->global->builtinPcall : nullptr;
+    Closure* pcallCl = (allowBuiltinPcall && t_inBuiltinPcall == 0 && L->global) ? L->global->builtinPcall : nullptr;
     if (pcallCl)
     {
         {
@@ -586,7 +594,10 @@ static inline int call_referenced_function(lua_State* L, int ref)
         lua_insert(L, 1);
 
         const int ciDepth = int(L->ci - L->base_ci);
-        luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
+        {
+            BuiltinPcallDepthGuard depthGuard;
+            luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
+        }
         if (isyielded(L) || L->status == SCHEDULED_REENTRY || L->status == LUA_YIELD || L->status == LUA_BREAK)
         {
             PushBuiltinPcallFrame(L, ciDepth);
@@ -789,7 +800,7 @@ int HookLuaDispatcher(lua_State* L)
                 if (byProto != HookProtoRecords.end() && byProto->second != LUA_NOREF)
                 {
                     lua_remove(L, 1); // drop the target the chunk passed
-                    return call_referenced_function(L, byProto->second);
+                    return call_referenced_function(L, byProto->second, false);
                 }
             }
         }
@@ -804,7 +815,7 @@ int HookLuaDispatcher(lua_State* L)
         luaL_error(L, ("hookfunction: missing Lua hook"));
     }
 
-    return call_referenced_function(L, it->second.HookRef);
+    return call_referenced_function(L, it->second.HookRef, false);
 }
 
 // Builds a fresh dispatcher proto for one hooked Lua target. Every target
