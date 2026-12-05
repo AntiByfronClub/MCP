@@ -16,6 +16,14 @@ jobs:
       with:
         submodules: recursive
 
-    - name: List files
-      run: Get-ChildItem -Recurse -Depth 2
-      shell: pwsh
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@v2
+
+    - name: Build
+      run: msbuild Orion.sln /p:Configuration=Release /p:Platform=x64
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: Module
+        path: build/bin/x64/Release/Module.dll
