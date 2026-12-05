@@ -1,6 +1,7 @@
 #include "core/features/result_channel.hpp"
 
 #include <lua.h>
+#include <lualib.h>
 
 #include <chrono>
 #include <condition_variable>
