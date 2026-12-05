@@ -821,6 +821,10 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     if (target->isC)
         lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
 
+    // Lazily install debug.info wrapper so hooked closures preserve their original
+    // debug info without adding a C frame overhead before any hook is installed.
+    ensure_debug_info_hook(L);
+
     HookRecord& record = HookRecords[target];
     if (record.TargetRef == LUA_NOREF)
     {
