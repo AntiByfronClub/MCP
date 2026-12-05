@@ -2258,6 +2258,7 @@ int firetouchinterest(lua_State* LS)
         s_activeTouches.insert(pairKey);
     }
 
+    const char* sigName = Toggle == 0 ? ("Touched") : ("TouchEnded");
     bool firedViaEngine = false;
     if (BasePart && BasePartTouch)
     {
@@ -2275,16 +2276,63 @@ int firetouchinterest(lua_State* LS)
                              &Overlap, sizeof(Overlap));
             if (Overlap)
             {
+                bool engineFired = false;
+                int connRef = LUA_NOREF;
+                lua_getfield(LS, 1, sigName);
+                if (!lua_isnil(LS, -1))
+                {
+                    lua_getfield(LS, -1, ("Once"));
+                    if (lua_isfunction(LS, -1))
+                    {
+                        lua_pushvalue(LS, -2);
+                        lua_pushlightuserdata(LS, &engineFired);
+                        lua_pushcclosure(
+                            LS,
+                            [](lua_State* L1) -> int
+                            {
+                                auto* flag = static_cast<bool*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                                if (flag)
+                                    *flag = true;
+                                return 0;
+                            },
+                            ("touchProbe"), 1);
+                        if (lua_pcall(LS, 2, 1, 0) == LUA_OK && lua_isuserdata(LS, -1))
+                            connRef = lua_ref(LS, -1);
+                    }
+                    lua_pop(LS, 1);
+                }
+                lua_pop(LS, 1);
+
                 Roblox::FireTouchInterest(Overlap, Touch1, Touch2, Toggle != 0, true);
-                firedViaEngine = true;
+                firedViaEngine = engineFired;
+
+                if (connRef != LUA_NOREF)
+                {
+                    lua_getref(LS, connRef);
+                    if (lua_isuserdata(LS, -1))
+                    {
+                        lua_getfield(LS, -1, ("Disconnect"));
+                        if (lua_isfunction(LS, -1))
+                        {
+                            lua_pushvalue(LS, -2);
+                            lua_pcall(LS, 1, 0, 0);
+                        }
+                        else
+                        {
+                            lua_pop(LS, 1);
+                        }
+                    }
+                    lua_pop(LS, 1);
+                    lua_unref(LS, connRef);
+                }
             }
         }
     }
 
     if (!firedViaEngine)
     {
-        dispatch_touch_signal(LS, 1, 2, Toggle == 0 ? "Touched" : "TouchEnded");
-        dispatch_touch_signal(LS, 2, 1, Toggle == 0 ? "Touched" : "TouchEnded");
+        dispatch_touch_signal(LS, 1, 2, sigName);
+        dispatch_touch_signal(LS, 2, 1, sigName);
     }
 
     return 0;
