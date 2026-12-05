@@ -815,6 +815,12 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     if (ProtectedClosures.contains(target))
         luaL_error(L, ("hookfunction: target is protected"));
 
+    // Hooking a C builtin requires disabling safeenv fastcalls on this thread's
+    // globals so LOP_FASTCALL routes through the hooked closure instead of the
+    // VM's inline builtin table.
+    if (target->isC)
+        lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
+
     HookRecord& record = HookRecords[target];
     if (record.TargetRef == LUA_NOREF)
     {
@@ -1307,7 +1313,6 @@ int isfunctionhooked(lua_State* L)
 
 inline int FinishLoadstring(lua_State* L, const std::string& Bytecode, const char* ChunkName)
 {
-    lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
     if (luau_load(L, ChunkName, Bytecode.data(), Bytecode.size(), 0) != LUA_OK)
     {
         LOGF("Loadstring", "Load failed: %s", lua_tostring(L, -1));
