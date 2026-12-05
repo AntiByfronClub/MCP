@@ -87,7 +87,7 @@ std::string Execution::CompileScript(std::string Source)
 
     Luau::CompileOptions Options;
     Options.debugLevel = (Source.size() >= 65536) ? 1 : 2;
-    Options.optimizationLevel = (Source.size() >= 262144) ? 2 : 1;
+    Options.optimizationLevel = 1;
     Options.mutableGlobals = CommonGlobals;
     Options.vectorLib = "Vector3";
     Options.vectorCtor = "new";

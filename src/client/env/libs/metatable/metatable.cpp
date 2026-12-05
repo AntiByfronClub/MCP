@@ -235,10 +235,15 @@ inline int hookmetamethod(lua_State* L)
     // Preserve the metatable slot and all existing references to the
     // closure. hookfunction returns an anchored copy of its old body.
     Closures::ensure_debug_info_hook(L);
+    const char* targetType = luaL_typename(L, 1);
+    const bool isInstanceTarget = lua_isuserdata(L, 1) && targetType && std::strcmp(targetType, "Instance") == 0;
     const int results = Closures::hookfunction(L, old_method, 3);
-    auto record = Closures::HookRecords.find(target);
-    if (record != Closures::HookRecords.end())
-        record->second.PreserveFrameIdentity = true;
+    if (isInstanceTarget)
+    {
+        auto record = Closures::HookRecords.find(target);
+        if (record != Closures::HookRecords.end())
+            record->second.PreserveFrameIdentity = true;
+    }
     return results;
 }
 

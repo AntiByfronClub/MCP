@@ -18,8 +18,10 @@
 #include "renderer/ui/ui.hpp"
 #include "utils/utils.hpp"
 
+#include <TlHelp32.h>
 #include <Windows.h>
 
+#include <TlHelp32.h>
 #include <d3d11.h>
 #include <imgui.h>
 #include <imgui/addons/TextEditor.h>
@@ -323,6 +325,111 @@ static void DescribeAddress(uintptr_t addr, char* out, size_t outSize)
     snprintf(out, outSize, "unknown");
 }
 
+static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
+{
+    if (!CheckMemory(cand) || !CheckMemory(cand + sizeof(lua_State)))
+        return false;
+    __try
+    {
+        auto* L = reinterpret_cast<lua_State*>(cand);
+        if (L->tt != LUA_TTHREAD)
+            return false;
+        if (!L->global || !CheckMemory(reinterpret_cast<uintptr_t>(L->global)))
+            return false;
+        if (!L->base_ci || !L->ci || L->ci < L->base_ci || (L->ci - L->base_ci) > 512)
+            return false;
+        if (!CheckMemory(reinterpret_cast<uintptr_t>(L->ci)))
+            return false;
+
+        size_t pos = 0;
+        pos += static_cast<size_t>(
+            snprintf(out + pos, outSize - pos, "L=%p depth=%td [", L, L->ci - L->base_ci));
+        int frames = 0;
+        for (CallInfo* ci = L->ci; ci >= L->base_ci && frames < 12 && pos + 64 < outSize; --ci, ++frames)
+        {
+            if (!CheckMemory(reinterpret_cast<uintptr_t>(ci)) || !ci->func ||
+                !CheckMemory(reinterpret_cast<uintptr_t>(ci->func)))
+                break;
+            if (!ttisfunction(ci->func))
+                continue;
+            Closure* cl = clvalue(ci->func);
+            if (!cl || !CheckMemory(reinterpret_cast<uintptr_t>(cl)))
+                continue;
+            if (cl->isC)
+            {
+                TString* dnTs = static_cast<TString*>(cl->c.debugname);
+                const char* dn = (dnTs && CheckMemory(reinterpret_cast<uintptr_t>(dnTs))) ? getstr(dnTs) : "?";
+                char fdesc[64]{};
+                DescribeAddress(reinterpret_cast<uintptr_t>(static_cast<lua_CFunction>(cl->c.f)), fdesc, sizeof(fdesc));
+                pos += static_cast<size_t>(
+                    snprintf(out + pos, outSize - pos, "C:%s(%s) <- ", dn, fdesc));
+            }
+            else
+            {
+                Proto* p = cl->l.p;
+                if (p && CheckMemory(reinterpret_cast<uintptr_t>(p)))
+                {
+                    TString* srcTs = static_cast<TString*>(p->source);
+                    const char* src = (srcTs && CheckMemory(reinterpret_cast<uintptr_t>(srcTs))) ? getstr(srcTs) : "?";
+                    TString* dnTs = static_cast<TString*>(p->debugname);
+                    const char* dn = (dnTs && CheckMemory(reinterpret_cast<uintptr_t>(dnTs))) ? getstr(dnTs) : "";
+                    int pc = -1;
+                    Instruction* code = static_cast<Instruction*>(p->code);
+                    if (ci->savedpc && code && ci->savedpc >= code && (ci->savedpc - code) < p->sizecode)
+                        pc = static_cast<int>(ci->savedpc - code);
+                    pos += static_cast<size_t>(
+                        snprintf(out + pos, outSize - pos, "L:%s:%d(%s)@pc=%d <- ", src, p->linedefined, dn, pc));
+                }
+            }
+        }
+        if (pos + 2 < outSize)
+            snprintf(out + pos, outSize - pos, "]");
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void DumpLuaStackFromContext(const CONTEXT& ctx, DWORD tid)
+{
+    const uintptr_t regs[] = {
+        ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.Rsp,
+        ctx.R8,  ctx.R9,  ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
+    };
+    char buf[1024]{};
+    for (uintptr_t r : regs)
+    {
+        if (TryDumpLuaStateStack(r, buf, sizeof(buf)))
+        {
+            LOGF("Watchdog", "  LuaStack(reg) tid=%lu %s", static_cast<unsigned long>(tid), buf);
+            return;
+        }
+    }
+    if (ctx.Rsp > 0x10000)
+    {
+        const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(ctx.Rsp);
+        for (int s = 0; s < 64; ++s)
+        {
+            uintptr_t val = 0;
+            __try
+            {
+                val = sp[s];
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                break;
+            }
+            if (TryDumpLuaStateStack(val, buf, sizeof(buf)))
+            {
+                LOGF("Watchdog", "  LuaStack(rsp+%d) tid=%lu %s", s * 8, static_cast<unsigned long>(tid), buf);
+                return;
+            }
+        }
+    }
+}
+
 static void StartHangWatchdogOnce()
 {
     if (g_WatchdogStarted.exchange(true))
@@ -362,34 +469,130 @@ static void StartHangWatchdogOnce()
                 const bool inHook = g_InStepHook.load(std::memory_order_acquire);
 
                 uintptr_t rip = 0;
+                uintptr_t rip2 = 0;
                 uintptr_t rsp = 0;
                 char ripDesc[128] = "unavailable";
+                char rip2Desc[128] = "unavailable";
                 if (tid != 0)
                 {
                     HANDLE hThread =
                         OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
                     if (hThread)
                     {
-                        if (SuspendThread(hThread) != static_cast<DWORD>(-1))
+                        auto sampleRip = [&](uintptr_t& outRip, uintptr_t& outRsp, char* desc, size_t descSz)
                         {
-                            CONTEXT ctx{};
-                            ctx.ContextFlags = CONTEXT_CONTROL;
-                            if (GetThreadContext(hThread, &ctx))
+                            if (SuspendThread(hThread) != static_cast<DWORD>(-1))
                             {
-                                rip = static_cast<uintptr_t>(ctx.Rip);
-                                rsp = static_cast<uintptr_t>(ctx.Rsp);
-                                DescribeAddress(rip, ripDesc, sizeof(ripDesc));
+                                CONTEXT ctx{};
+                                ctx.ContextFlags = CONTEXT_CONTROL;
+                                if (GetThreadContext(hThread, &ctx))
+                                {
+                                    outRip = static_cast<uintptr_t>(ctx.Rip);
+                                    outRsp = static_cast<uintptr_t>(ctx.Rsp);
+                                    DescribeAddress(outRip, desc, descSz);
+                                }
+                                ResumeThread(hThread);
                             }
-                            ResumeThread(hThread);
-                        }
+                        };
+                        sampleRip(rip, rsp, ripDesc, sizeof(ripDesc));
+                        Sleep(200);
+                        uintptr_t rsp2 = 0;
+                        sampleRip(rip2, rsp2, rip2Desc, sizeof(rip2Desc));
                         CloseHandle(hThread);
                     }
                 }
 
-                LOGF("Watchdog", "HANG DETECTED (%llums): phase=%s inStepHook=%d tid=%lu rip=0x%llX (%s) rsp=0x%llX",
+                LOGF("Watchdog",
+                     "HANG DETECTED (%llums): phase=%s inStepHook=%d tid=%lu rip1=0x%llX (%s) rip2=0x%llX (%s) %s "
+                     "rsp=0x%llX",
                      static_cast<unsigned long long>(stalledMs), phase ? phase : "null", inHook ? 1 : 0,
                      static_cast<unsigned long>(tid), static_cast<unsigned long long>(rip), ripDesc,
+                     static_cast<unsigned long long>(rip2), rip2Desc,
+                     (rip != 0 && rip == rip2) ? "[STUCK/BLOCKED]" : "[SPINNING]",
                      static_cast<unsigned long long>(rsp));
+
+                // Dump any thread in this process that is spinning outside ntdll/win32u
+                // OR has a return address inside Module.dll on its stack.
+                HMODULE selfMod = nullptr;
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(&DescribeAddress), &selfMod);
+                uintptr_t selfStart = reinterpret_cast<uintptr_t>(selfMod);
+                uintptr_t selfEnd = 0;
+                if (selfMod)
+                {
+                    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(selfMod);
+                    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(selfStart + dos->e_lfanew);
+                    selfEnd = selfStart + nt->OptionalHeader.SizeOfImage;
+                }
+
+                const DWORD myPid = GetCurrentProcessId();
+                const DWORD myTid = GetCurrentThreadId();
+                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if (snap != INVALID_HANDLE_VALUE)
+                {
+                    THREADENTRY32 te{};
+                    te.dwSize = sizeof(te);
+                    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+                    {
+                        if (te.th32OwnerProcessID != myPid || te.th32ThreadID == myTid)
+                            continue;
+                        HANDLE hT = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                               FALSE, te.th32ThreadID);
+                        if (!hT)
+                            continue;
+                        if (SuspendThread(hT) != static_cast<DWORD>(-1))
+                        {
+                            CONTEXT tctx{};
+                            tctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                            if (GetThreadContext(hT, &tctx))
+                            {
+                                const uintptr_t tRip = static_cast<uintptr_t>(tctx.Rip);
+                                char tDesc[128]{};
+                                DescribeAddress(tRip, tDesc, sizeof(tDesc));
+
+                                char modHits[256]{};
+                                size_t hitPos = 0;
+                                if (selfStart && selfEnd && tctx.Rsp > 0x10000)
+                                {
+                                    const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(tctx.Rsp);
+                                    for (int s = 0; s < 128 && hitPos + 24 < sizeof(modHits); ++s)
+                                    {
+                                        uintptr_t val = 0;
+                                        __try
+                                        {
+                                            val = sp[s];
+                                        }
+                                        __except (EXCEPTION_EXECUTE_HANDLER)
+                                        {
+                                            break;
+                                        }
+                                        if (val >= selfStart && val < selfEnd)
+                                        {
+                                            hitPos += static_cast<size_t>(
+                                                snprintf(modHits + hitPos, sizeof(modHits) - hitPos, "+0x%llX ",
+                                                         static_cast<unsigned long long>(val - selfStart)));
+                                        }
+                                    }
+                                }
+
+                                const bool inSystemWait = strstr(tDesc, "ntdll.dll") != nullptr ||
+                                                          strstr(tDesc, "win32u.dll") != nullptr ||
+                                                          strstr(tDesc, "KERNELBASE.dll") != nullptr;
+                                if (!inSystemWait || hitPos > 0)
+                                {
+                                    LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
+                                         static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
+                                    if (!inSystemWait)
+                                        DumpLuaStackFromContext(tctx, te.th32ThreadID);
+                                }
+                            }
+                            ResumeThread(hT);
+                        }
+                        CloseHandle(hT);
+                    }
+                    CloseHandle(snap);
+                }
             }
         })
         .detach();

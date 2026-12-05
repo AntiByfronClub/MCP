@@ -55,6 +55,8 @@ static std::mutex NamecallFramesMutex;
 static std::atomic<int> ActiveNamecallFrameCount{0};
 std::unordered_map<void*, SignalRecord> SignalRecords;
 int DebugInfoOriginalRef = LUA_NOREF;
+static lua_CFunction OrigDebugInfoFn = nullptr;
+static lua_CFunction OrigDebugTracebackFn = nullptr;
 int InvokeOriginalRef = LUA_NOREF;
 bool InvokeHookInstalled = false;
 std::unordered_set<Closure*> HardenedErrorFrames;
@@ -143,6 +145,8 @@ void ResetLibraryState()
     InvokeOriginalRef = LUA_NOREF;
     InvokeHookInstalled = false;
     DebugInfoOriginalRef = LUA_NOREF;
+    OrigDebugInfoFn = nullptr;
+    OrigDebugTracebackFn = nullptr;
     HiddenClosures.clear();
     HiddenLevels.clear();
     HiddenClosureRefs.clear();
@@ -880,12 +884,10 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     if (target->isC)
         lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
 
-    // Lazily install debug.info / debug.traceback / error wrappers on BOTH
-    // executor and main game thread so game scripts cannot see hook frames or
-    // the hook's debug.info.
+    // Lazily install debug.info / debug.traceback wrappers in-place so game
+    // scripts cannot see hook frames without changing closure identity or C-stack depth.
     ensure_debug_info_hook(L);
     ensure_debug_traceback_hook(L);
-    ensure_error_hook(L);
 
     HookRecord* recordPtr = nullptr;
     {
@@ -1436,7 +1438,7 @@ int loadstring(lua_State* L)
     std::string Source(rawSource, sourceLen);
     std::string ChunkName = luaL_optstring(L, 2, ("@Script"));
 
-    LOGF("Loadstring", "Compiling %zu bytes", sourceLen);
+    LOGF("Loadstring", "Compiling %zu bytes (head=%.60s)", sourceLen, Source.c_str());
 
     std::string CachedBytecode;
     if (Execution::TryGetCachedBytecode(Source, CachedBytecode))
@@ -1516,17 +1518,16 @@ static inline int remap_debug_info_level(lua_State* L, lua_State* L1, int level)
 
     if (L1 == L)
     {
-        // This wrapper sits between db_info and the caller, so while it
-        // runs, frame j below it is what the caller sees as level j, and
-        // once db_info is pushed that same frame becomes level j + 1.
-        // Frame 1 is the caller itself - it is the one asking, so it is
-        // never skipped (the hook dispatcher queries its own frame).
+        // OrigDebugInfoFn is invoked directly in this C frame, so frame j
+        // below us is level j with zero extra C-frame shift.
+        // Frame 1 is the caller itself - never skipped (the hook dispatcher
+        // queries its own frame).
         for (int j = 1; j < maxLevel; ++j)
         {
             if (j > 1 && frame_is_hidden_ci(L, L->ci - j))
                 continue;
             if (--level == 0)
-                return j + 1;
+                return j;
         }
         return -1;
     }
@@ -1555,8 +1556,6 @@ static int debug_info_wrapper(lua_State* L)
     else if (lua_isthread(L, 1) && lua_isfunction(L, 2))
         fnIdx = 2;
 
-    const char* level0What = nullptr;
-    bool fixLevel0Name = false;
     bool hasFakeFrame = false;
     std::string fakeFrameName;
     int fakeFrameLine = 0;
@@ -1596,15 +1595,7 @@ static int debug_info_wrapper(lua_State* L)
             }
             else
             {
-                if (requested == 0 && L1 == L && ttisfunction(L->ci->func))
-                {
-                    frameIdentity = clvalue(L->ci->func);
-                    fixLevel0Name = true;
-                    if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
-                        level0What = lua_tostring(L, levelIdx + 1);
-                }
-
-                const int physicalLevel = mapped - (L1 == L ? 1 : 0);
+                const int physicalLevel = mapped;
                 if (physicalLevel >= 0 && physicalLevel < L1->ci - L1->base_ci)
                 {
                     CallInfo* frame = L1->ci - physicalLevel;
@@ -1644,15 +1635,25 @@ static int debug_info_wrapper(lua_State* L)
         }
     }
 
-    // Resolve the original debug.info from registry so debug_info_wrapper keeps 0 upvalues.
-    const int nargs = top;
-    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
-    lua_insert(L, 1);
-    lua_call(L, nargs, LUA_MULTRET);
-    const int results = lua_gettop(L);
-    if (frameIdentity)
+    // Invoke native db_info directly in this C frame so L->nCcalls and
+    // level 0 identity remain 100% identical to unhooked Roblox.
+    int results = 0;
+    if (OrigDebugInfoFn)
     {
-        for (int i = 1; i <= results; ++i)
+        results = OrigDebugInfoFn(L);
+    }
+    else
+    {
+        const int nargs = top;
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
+        lua_insert(L, 1);
+        lua_call(L, nargs, LUA_MULTRET);
+        results = lua_gettop(L);
+    }
+    const int retBase = lua_gettop(L) - results + 1;
+    if (frameIdentity && results > 0)
+    {
+        for (int i = retBase; i < retBase + results; ++i)
         {
             if (lua_isfunction(L, i))
             {
@@ -1661,30 +1662,10 @@ static int debug_info_wrapper(lua_State* L)
             }
         }
     }
-    if (fixLevel0Name && level0What)
+    if (hasFakeFrame && fakeFrameWhat && results > 0)
     {
-        int resIdx = 1;
-        for (int i = 0; level0What[i] && resIdx <= results; ++i)
-        {
-            if (level0What[i] == 'a')
-                resIdx += 2;
-            else if (level0What[i] == 'n')
-            {
-                if (lua_isnil(L, resIdx))
-                {
-                    lua_pushstring(L, "info");
-                    lua_replace(L, resIdx);
-                }
-                resIdx += 1;
-            }
-            else
-                resIdx += 1;
-        }
-    }
-    if (hasFakeFrame && fakeFrameWhat)
-    {
-        int resIdx = 1;
-        for (int i = 0; fakeFrameWhat[i] && resIdx <= results; ++i)
+        int resIdx = retBase;
+        for (int i = 0; fakeFrameWhat[i] && resIdx < retBase + results; ++i)
         {
             if (fakeFrameWhat[i] == 'a')
                 resIdx += 2;
@@ -1732,48 +1713,29 @@ static int debug_traceback_wrapper(lua_State* L)
 
     // level exactly as db_traceback would read it
     int requested = sameThread ? 1 : 0;
-    bool shiftIt = false;
-
-    if (levelIdx <= top && !lua_isnoneornil(L, levelIdx))
-    {
-        if (lua_isnumber(L, levelIdx))
-        {
-            requested = (int)lua_tointeger(L, levelIdx);
-            shiftIt = requested >= 0; // negatives are forwarded, the
-            // original raises on them
-        }
-        // a non-number level is forwarded untouched so db_traceback
-        // still produces its own argument error
-    }
-    else
-    {
-        // absent or explicit nil: materialise the default ourselves so
-        // the shift can be applied to it
-        shiftIt = true;
-    }
-
-    if (shiftIt)
-    {
-        // this wrapper sits between the caller and db_traceback, so
-        // every level the caller counts starts one frame lower on the
-        // way in. db_traceback skips C frames anyway, which is why the
-        // unshifted default still looked right - explicit levels did not.
-        while (lua_gettop(L) < levelIdx)
-            lua_pushnil(L); // fills a missing message slot with nil,
-        // which luaL_optstring treats as absent
-        lua_pushinteger(L, requested + (sameThread ? 1 : 0));
-        lua_replace(L, levelIdx);
-    }
+    if (levelIdx <= top && !lua_isnoneornil(L, levelIdx) && lua_isnumber(L, levelIdx))
+        requested = (int)lua_tointeger(L, levelIdx);
 
     const int walkStart = requested;
 
-    const int nargs = lua_gettop(L);
-    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback")); // the real debug.traceback
-    lua_insert(L, 1);
-    lua_call(L, nargs, LUA_MULTRET);
+    int results = 0;
+    if (OrigDebugTracebackFn)
+    {
+        results = OrigDebugTracebackFn(L);
+    }
+    else
+    {
+        const int nargs = lua_gettop(L);
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
+        lua_insert(L, 1);
+        lua_call(L, nargs, LUA_MULTRET);
+        results = lua_gettop(L);
+    }
 
-    const int results = lua_gettop(L);
-    if (results < 1 || lua_type(L, 1) != LUA_TSTRING)
+    if (results < 1)
+        return results;
+    const int retIdx = lua_gettop(L) - results + 1;
+    if (lua_type(L, retIdx) != LUA_TSTRING)
         return results;
 
     // frames the original is about to print, in output order. Only the
@@ -1833,7 +1795,7 @@ static int debug_traceback_wrapper(lua_State* L)
     }
 
     size_t len = 0;
-    const char* raw = lua_tolstring(L, 1, &len);
+    const char* raw = lua_tolstring(L, retIdx, &len);
     const std::string original(raw, len);
 
     // Roblox's native debug.traceback omits executor loadstring frames and returns
@@ -1854,8 +1816,8 @@ static int debug_traceback_wrapper(lua_State* L)
         }
         rebuilt += original.substr(markerPos + sizeof("Stack Begin\n") - 1);
         lua_pushlstring(L, rebuilt.data(), rebuilt.size());
-        lua_replace(L, 1);
-        return lua_gettop(L);
+        lua_replace(L, retIdx);
+        return results;
     }
 
     bool anyHidden = false;
@@ -1924,74 +1886,32 @@ static int debug_traceback_wrapper(lua_State* L)
     }
 
     lua_pushlstring(L, rebuilt.data(), rebuilt.size());
-    lua_replace(L, 1);
-    return lua_gettop(L);
+    lua_replace(L, retIdx);
+    return results;
 }
 
 void ensure_debug_info_hook(lua_State* L)
 {
-    int top = lua_gettop(L);
+    const int top = lua_gettop(L);
+
+    auto patchInfoClosure = [&](Closure* cl)
+    {
+        if (!cl || !cl->isC || cl->c.f == debug_info_wrapper)
+            return;
+        if (!OrigDebugInfoFn)
+            OrigDebugInfoFn = static_cast<lua_CFunction>(cl->c.f);
+        cl->c.f = debug_info_wrapper;
+    };
 
     lua_getglobal(L, "debug");
-    if (!lua_istable(L, -1))
+    if (lua_istable(L, -1))
     {
-        lua_settop(L, top);
-        return;
+        lua_getfield(L, -1, "info");
+        if (lua_isfunction(L, -1))
+            patchInfoClosure(clvalue(index2addr(L, -1)));
     }
-    int dbgIdx = top + 1;
+    lua_settop(L, top);
 
-    lua_getfield(L, dbgIdx, "info");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_settop(L, top);
-        return;
-    }
-
-    Closure* info = clvalue(index2addr(L, -1));
-    if (info->isC && info->c.f == debug_info_wrapper)
-    {
-        // already wrapped on this state: leave everything alone
-        lua_settop(L, top);
-        return;
-    }
-
-    // first wrap on this state: capture the original implementation. It
-    // is handed to the wrapper as an upvalue, so resolution is bound to
-    // this state's closure and can never reach into another state's
-    // registry. The global ref is kept only as the record that a wrapper
-    // was installed here - nothing dereferences it across states.
-    //
-    // lua_ref does not pop, so the duplicate and the fetched `info` both
-    // have to come off before the copy table takes top + 2.
-    const int dbgReadonly = lua_getreadonly(L, dbgIdx);
-    lua_pushvalue(L, -1);
-    DebugInfoOriginalRef = lua_ref(L, -1);
-    lua_pop(L, 2); // ref copy + the `info` we fetched
-
-    if (DebugInfoOriginalRef == LUA_NOREF)
-    {
-        lua_settop(L, top);
-        return;
-    }
-
-    // Mutate debug.info in-place so the debug table identity stays intact
-    // and isexecutorclosure(debug.info) remains false like native Roblox.
-    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
-    const bool hasOrigInfo = lua_isfunction(L, -1);
-    lua_pop(L, 1);
-    if (!hasOrigInfo)
-    {
-        lua_getref(L, DebugInfoOriginalRef);
-        lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
-    }
-    lua_setreadonly(L, dbgIdx, false);
-    lua_pushcclosurek(L, debug_info_wrapper, ("info"), 0, DispatchContinuation);
-    lua_setfield(L, dbgIdx, "info");
-    lua_setreadonly(L, dbgIdx, dbgReadonly);
-
-    // Also patch Roblox's mainthread debug.info in-place so game scripts
-    // (including ones that cached `local info = debug.info` before hooking)
-    // resolve through debug_info_wrapper.
     if (L->global && L->global->mainthread && L->global->mainthread != L)
     {
         lua_State* ML = L->global->mainthread;
@@ -2001,73 +1921,34 @@ void ensure_debug_info_hook(lua_State* L)
         {
             lua_getfield(ML, -1, "info");
             if (lua_isfunction(ML, -1))
-            {
-                Closure* mainInfo = clvalue(index2addr(ML, -1));
-                if (mainInfo && mainInfo->isC && mainInfo->c.f != debug_info_wrapper)
-                {
-                    Closure* cloned = clone_closure(L, mainInfo);
-                    push_closure(L, cloned);
-                    lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
-                    mainInfo->c.f = debug_info_wrapper;
-                    mainInfo->c.cont = DispatchContinuation;
-                }
-            }
+                patchInfoClosure(clvalue(index2addr(ML, -1)));
         }
         lua_settop(ML, mTop);
     }
-
-    lua_settop(L, top);
 }
 
-// setstackhidden -> debug.traceback, installed the same way as info.
-// The original rides in as upvalue 1, so nothing is resolved through a
-// ref that could belong to a different state's registry.
 void ensure_debug_traceback_hook(lua_State* L)
 {
     const int top = lua_gettop(L);
 
+    auto patchTbClosure = [&](Closure* cl)
+    {
+        if (!cl || !cl->isC || cl->c.f == debug_traceback_wrapper)
+            return;
+        if (!OrigDebugTracebackFn)
+            OrigDebugTracebackFn = static_cast<lua_CFunction>(cl->c.f);
+        cl->c.f = debug_traceback_wrapper;
+    };
+
     lua_getglobal(L, "debug");
-    if (!lua_istable(L, -1))
+    if (lua_istable(L, -1))
     {
-        lua_settop(L, top);
-        return;
+        lua_getfield(L, -1, "traceback");
+        if (lua_isfunction(L, -1))
+            patchTbClosure(clvalue(index2addr(L, -1)));
     }
-    const int dbgIdx = top + 1;
+    lua_settop(L, top);
 
-    lua_getfield(L, dbgIdx, "traceback");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_settop(L, top);
-        return;
-    }
-
-    Closure* tb = clvalue(index2addr(L, -1));
-    if (tb->isC && tb->c.f == debug_traceback_wrapper)
-    {
-        // already wrapped on this state
-        lua_settop(L, top);
-        return;
-    }
-
-    const int dbgReadonly = lua_getreadonly(L, dbgIdx);
-
-    // Mutate debug.traceback in-place (0 upvalues) without marking it as an executor closure.
-    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
-    if (lua_isfunction(L, -1))
-    {
-        lua_pop(L, 2); // existing orig + fetched tb
-    }
-    else
-    {
-        lua_pop(L, 1);
-        lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
-    }
-    lua_setreadonly(L, dbgIdx, false);
-    lua_pushcclosurek(L, debug_traceback_wrapper, ("traceback"), 0, DispatchContinuation);
-    lua_setfield(L, dbgIdx, "traceback");
-    lua_setreadonly(L, dbgIdx, dbgReadonly);
-
-    // Also patch Roblox's mainthread debug.traceback in-place for game scripts.
     if (L->global && L->global->mainthread && L->global->mainthread != L)
     {
         lua_State* ML = L->global->mainthread;
@@ -2077,22 +1958,10 @@ void ensure_debug_traceback_hook(lua_State* L)
         {
             lua_getfield(ML, -1, "traceback");
             if (lua_isfunction(ML, -1))
-            {
-                Closure* mainTb = clvalue(index2addr(ML, -1));
-                if (mainTb && mainTb->isC && mainTb->c.f != debug_traceback_wrapper)
-                {
-                    Closure* cloned = clone_closure(L, mainTb);
-                    push_closure(L, cloned);
-                    lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
-                    mainTb->c.f = debug_traceback_wrapper;
-                    mainTb->c.cont = DispatchContinuation;
-                }
-            }
+                patchTbClosure(clvalue(index2addr(ML, -1)));
         }
         lua_settop(ML, mTop);
     }
-
-    lua_settop(L, top);
 }
 
 static int error_hidden_wrapper(lua_State* L)
