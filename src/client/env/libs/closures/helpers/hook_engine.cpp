@@ -841,15 +841,7 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     int previousRef = LUA_NOREF;
     if (record.OriginalRef == LUA_NOREF)
     {
-        auto wrappedTarget = NewCClosureRefs.find(target);
-        if (target->isC && wrappedTarget != NewCClosureRefs.end() && wrappedTarget->second.FunctionRef != LUA_NOREF)
-        {
-            lua_getref(L, wrappedTarget->second.FunctionRef);
-        }
-        else
-        {
-            push_clone(L, target);
-        }
+        push_clone(L, target);
 
         record.OriginalRef = lua_ref(L, -1);
         record.OriginalClosure = to_closure(L, -1);
@@ -1416,11 +1408,27 @@ int loadstring(lua_State* L)
 // which makes a hidden frame indistinguishable from one that does not
 // exist to anything querying through debug.info.
 
-static inline int frame_is_hidden_ci(CallInfo* ci)
+static inline int frame_is_hidden_ci(lua_State* L1, CallInfo* ci)
 {
     if (!ci || !ttisfunction(ci->func))
         return 0;
-    return HiddenClosures.contains(clvalue(ci->func)) ? 1 : 0;
+    Closure* cl = clvalue(ci->func);
+    if (HiddenClosures.contains(cl))
+        return 1;
+    // If this frame is a hooked target trampoline AND its saved original body
+    // is active higher on the same stack, hide the trampoline so callers see
+    // the exact original stack depth (no extra frame).
+    auto it = HookRecords.find(cl);
+    if (it != HookRecords.end() && it->second.OriginalClosure && L1)
+    {
+        Closure* orig = it->second.OriginalClosure;
+        for (CallInfo* above = ci + 1; above <= L1->ci; ++above)
+        {
+            if (above->func && ttisfunction(above->func) && clvalue(above->func) == orig)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 // Maps the caller's stack level onto the level the real db_info must be
@@ -1453,7 +1461,7 @@ static inline int remap_debug_info_level(lua_State* L, lua_State* L1, int level)
         // never skipped (the hook dispatcher queries its own frame).
         for (int j = 1; j < maxLevel; ++j)
         {
-            if (j > 1 && frame_is_hidden_ci(L->ci - j))
+            if (j > 1 && frame_is_hidden_ci(L, L->ci - j))
                 continue;
             if (--level == 0)
                 return j + 1;
@@ -1466,7 +1474,7 @@ static inline int remap_debug_info_level(lua_State* L, lua_State* L1, int level)
     // foreign thread is that thread's running function.
     for (int n = 0; n < maxLevel; ++n)
     {
-        if (n > 0 && frame_is_hidden_ci(L1->ci - n))
+        if (n > 0 && frame_is_hidden_ci(L1, L1->ci - n))
             continue;
         if (level-- == 0)
             return n;
