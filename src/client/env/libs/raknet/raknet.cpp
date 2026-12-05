@@ -811,6 +811,10 @@ void HookRbxTransportConn(uintptr_t conn)
     rbxConnHooked = true;
 }
 static bool g_diagScanned = false;
+bool NeedsDiagScan()
+{
+    return !g_diagScanned;
+}
 void DiagScan(lua_State* L, uintptr_t recvJob)
 {
     if (g_diagScanned || !L)

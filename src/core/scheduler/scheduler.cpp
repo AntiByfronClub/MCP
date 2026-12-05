@@ -419,7 +419,9 @@ static bool ExecuteGameImpl()
         if (uintptr_t peerJob = task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameSend, 0))
             Raknet::InitializeHook(peerJob);
     }
-    Raknet::DiagScan(Shared::ExploitThread, task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
+    if (Raknet::NeedsDiagScan())
+        Raknet::DiagScan(Shared::ExploitThread,
+                         task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
     Raknet::ProcessCallbacks(Shared::ExploitThread);
     Yielding::RunYield();
     return true;

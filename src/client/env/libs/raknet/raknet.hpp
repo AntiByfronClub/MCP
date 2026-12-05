@@ -179,6 +179,7 @@ int64_t __fastcall rakpeerSendSharedHook(int64_t* _this, int64_t* bitStream, Pac
                                          bool Broadcast, uint32_t ForceReceiptNumber, uint64_t unk);
 void* __fastcall rakpeerReceiveHook(int64_t* _this);
 void InitializeHook(uintptr_t Peer);
+bool NeedsDiagScan();
 void DiagScan(lua_State* L, uintptr_t recvJob);
 
 int raknet_desync(lua_State* L);

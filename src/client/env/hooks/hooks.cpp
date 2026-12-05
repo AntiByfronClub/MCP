@@ -13,6 +13,7 @@
 
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -21,7 +22,7 @@ lua_CFunction original_newindex = nullptr;
 lua_CFunction original_namecall = nullptr;
 static const char g_NativeInstanceIndexKey = 0;
 
-static std::unordered_set<std::string> blocked_funcs = {
+static const std::unordered_set<std::string_view> blocked_funcs = {
     "Load",
     "OpenScreenshotsFolder",
     "OpenVideosFolder",
@@ -166,22 +167,37 @@ static std::unordered_set<std::string> blocked_funcs = {
     "UninstallPlugin",
 };
 
-static std::unordered_set<std::string> blocked_services = {
+static const std::unordered_set<std::string_view> blocked_services = {
     "BrowserService",      "ScriptContext",  "ScriptProfilerService", "MicroProfilerService", "TestService",
     "StudioService",       "AccountService", "MessageBusService",     "OpenCloudService",     "HttpRbxApiService",
     "AvatarEditorService", "CaptureService", "LinkingService",
 };
 
-static std::string sanitize_key(const char* str, size_t len)
+static inline std::string_view sanitize_key_view(const char* str, size_t len, std::string& scratch)
 {
-    std::string key;
-    key.reserve(len);
+    if (!str || len == 0)
+        return {};
+    if (!std::memchr(str, '\0', len) && !std::memchr(str, '\1', len))
+        return std::string_view(str, len);
+
+    scratch.clear();
+    scratch.reserve(len);
     for (size_t i = 0; i < len; i++)
     {
         if (str[i] != '\0' && str[i] != '\1')
-            key += str[i];
+            scratch += str[i];
     }
-    return key;
+    return scratch;
+}
+
+static inline bool has_hooked_c_closure()
+{
+    for (const auto& entry : Closures::HookRecords)
+    {
+        if (entry.first && entry.first->isC)
+            return true;
+    }
+    return false;
 }
 
 static bool is_executor_state(lua_State* L)
@@ -241,39 +257,49 @@ static int UnbindFromRenderStep_Wrapper(lua_State* L)
     return lua_gettop(L);
 }
 
-static bool push_executor_method(lua_State* L, const std::string& key)
+static bool push_executor_method(lua_State* L, std::string_view key)
 {
+    if (key.empty() || (key[0] != 'H' && key[0] != 'G'))
+        return false;
+
     lua_CFunction function = nullptr;
     const char* registryKey = nullptr;
+    const char* debugName = nullptr;
     if (key == "HttpGet")
     {
         function = module::core::environment::c_http::http_get;
         registryKey = "module.instance_method.HttpGet";
+        debugName = "HttpGet";
     }
     else if (key == "HttpGetAsync")
     {
         function = module::core::environment::c_http::http_get;
         registryKey = "module.instance_method.HttpGetAsync";
+        debugName = "HttpGetAsync";
     }
     else if (key == "HttpPost")
     {
         function = module::core::environment::c_http::http_post;
         registryKey = "module.instance_method.HttpPost";
+        debugName = "HttpPost";
     }
     else if (key == "HttpPostAsync")
     {
         function = module::core::environment::c_http::http_post;
         registryKey = "module.instance_method.HttpPostAsync";
+        debugName = "HttpPostAsync";
     }
     else if (key == "GetObjects")
     {
         function = Miscellaneous::GetObjects;
         registryKey = "module.instance_method.GetObjects";
+        debugName = "GetObjects";
     }
     else if (key == "GetObjectsAsync")
     {
         function = Miscellaneous::GetObjects;
         registryKey = "module.instance_method.GetObjectsAsync";
+        debugName = "GetObjectsAsync";
     }
     else
         return false;
@@ -282,7 +308,7 @@ static bool push_executor_method(lua_State* L, const std::string& key)
     if (!lua_isfunction(L, -1))
     {
         lua_pop(L, 1);
-        lua_pushcclosure(L, function, key.c_str(), 0);
+        lua_pushcclosure(L, function, debugName, 0);
         lua_pushvalue(L, -1);
         lua_rawsetfield(L, LUA_REGISTRYINDEX, registryKey);
     }
@@ -319,51 +345,50 @@ int index_hook(lua_State* L)
     if (!is_executor_state(L))
         return original_index(L);
 
-    std::string key;
+    std::string scratch;
+    std::string_view key;
     if (lua_isstring(L, 2))
     {
         size_t len = 0;
         const char* str = lua_tolstring(L, 2, &len);
         if (str)
-            key = sanitize_key(str, len);
+            key = sanitize_key_view(str, len, scratch);
     }
 
     if (key.empty())
         return original_index(L);
 
-    if (blocked_funcs.count(key) > 0)
+    if (blocked_funcs.find(key) != blocked_funcs.end())
     {
-        luaL_error(L, "attempt to access blocked function '%s'", key.c_str());
+        luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
         return 0;
     }
 
-    if (is_executor_state(L))
+    if (push_executor_method(L, key))
+        return 1;
+    else if (key == "BindToRenderStep")
     {
-        if (push_executor_method(L, key))
+        int res = original_index(L);
+        if (res == 1 && lua_isfunction(L, -1))
+        {
+            lua_pushcclosure(L, BindToRenderStep_Wrapper, "BindToRenderStep", 1);
             return 1;
-        else if (key == "BindToRenderStep")
-        {
-            int res = original_index(L);
-            if (res == 1 && lua_isfunction(L, -1))
-            {
-                lua_pushcclosure(L, BindToRenderStep_Wrapper, "BindToRenderStep", 1);
-                return 1;
-            }
-            return res;
         }
-        else if (key == "UnbindFromRenderStep")
+        return res;
+    }
+    else if (key == "UnbindFromRenderStep")
+    {
+        int res = original_index(L);
+        if (res == 1 && lua_isfunction(L, -1))
         {
-            int res = original_index(L);
-            if (res == 1 && lua_isfunction(L, -1))
-            {
-                lua_pushcclosure(L, UnbindFromRenderStep_Wrapper, "UnbindFromRenderStep", 1);
-                return 1;
-            }
-            return res;
+            lua_pushcclosure(L, UnbindFromRenderStep_Wrapper, "UnbindFromRenderStep", 1);
+            return 1;
         }
+        return res;
     }
 
-    Reflection::ScopedScriptable scopedScriptable(L, 1, key.c_str());
+    const char* keyCStr = scratch.empty() ? key.data() : scratch.c_str();
+    Reflection::ScopedScriptable scopedScriptable(L, 1, keyCStr);
     return original_index(L);
 }
 
@@ -376,7 +401,8 @@ int newindex_hook(lua_State* L)
 
     size_t len = 0;
     const char* str = lua_tolstring(L, 2, &len);
-    std::string key = str ? sanitize_key(str, len) : std::string();
+    std::string scratch;
+    std::string_view key = str ? sanitize_key_view(str, len, scratch) : std::string_view{};
 
     // Record callback-property assignments (e.g. game.OnClose = func) so
     // getcallbackvalue can return them for instances whose native callback
@@ -386,7 +412,8 @@ int newindex_hook(lua_State* L)
     else if (lua_isnil(L, 3))
         Reflection::ClearTrackedCallback(L, 1, 2);
 
-    Reflection::ScopedScriptable scopedScriptable(L, 1, key.c_str());
+    const char* keyCStr = scratch.empty() ? (key.empty() ? "" : key.data()) : scratch.c_str();
+    Reflection::ScopedScriptable scopedScriptable(L, 1, keyCStr);
     return original_newindex(L);
 }
 
@@ -396,32 +423,36 @@ int namecall_hook(lua_State* L)
     sync_executor_tls_capabilities(L);
     const bool executorState = is_executor_state(L);
 
-    std::string key;
+    if (!executorState && !has_hooked_c_closure())
+        return original_namecall(L);
+
+    std::string scratch;
+    std::string_view key;
     if (L->namecall)
     {
         const char* str = L->namecall->data;
         size_t len = L->namecall->len;
         if (str)
-            key = sanitize_key(str, len);
+            key = sanitize_key_view(str, len, scratch);
     }
 
     if (key.empty())
         return original_namecall(L);
 
-    if (executorState && blocked_services.count(key) > 0)
-    {
-        luaL_error(L, "attempt to access blocked service '%s'", key.c_str());
-        return 0;
-    }
-
-    if (executorState && blocked_funcs.count(key) > 0)
-    {
-        luaL_error(L, "attempt to access blocked function '%s'", key.c_str());
-        return 0;
-    }
-
     if (executorState)
     {
+        if (blocked_services.find(key) != blocked_services.end())
+        {
+            luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
+            return 0;
+        }
+
+        if (blocked_funcs.find(key) != blocked_funcs.end())
+        {
+            luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
+            return 0;
+        }
+
         if (push_executor_method(L, key))
         {
             Closure* method = clvalue(luaA_toobject(L, -1));
@@ -451,7 +482,7 @@ int namecall_hook(lua_State* L)
         }
     }
 
-    if (Closures::HookRecords.empty())
+    if (!has_hooked_c_closure())
         return original_namecall(L);
 
     // A shared method hook applies to every caller of that closure, including
