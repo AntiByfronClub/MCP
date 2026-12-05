@@ -96,7 +96,7 @@ bool SendExact(SOCKET S, const void* Buf, size_t Size)
 
 void SendResponse(SOCKET S, bool Ok, const std::string& Json)
 {
-    uint8_t Status = Ok ? ResponseStatus::OK : ResponseStatus::ERROR;
+uint8_t Status = Ok ? ResponseStatus::OK : ResponseStatus::FAILURE;
     uint32_t Len   = htonl(static_cast<uint32_t>(Json.size()));
     SendExact(S, &Status, 1);
     SendExact(S, &Len, 4);
