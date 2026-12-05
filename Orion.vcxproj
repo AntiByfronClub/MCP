@@ -76,6 +76,7 @@
       <EnableUAC>false</EnableUAC>
       <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
+      <AdditionalOptions>/NODEFAULTLIB:LIBCMT %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -94,11 +95,14 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
+      <AdditionalOptions>/NODEFAULTLIB:LIBCMT %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\client\env\env.cpp" />
-    <ClCompile Include="src\client\env\hooks\hooks.cpp" />
+    <ClCompile Include="src\client\env\hooks\hooks.cpp">
+      <ObjectFileName>$(IntDir)client\env\hooks\</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="src\client\env\libs\actor\actor.cpp" />
     <ClCompile Include="src\client\env\libs\bit\bit.cpp" />
     <ClCompile Include="src\client\env\libs\cache\cache.cpp" />
@@ -132,7 +136,9 @@
     <ClCompile Include="src\core\diagnostics\log.cpp" />
     <ClCompile Include="src\core\execution\execution.cpp" />
     <ClCompile Include="src\core\features\result_channel.cpp" />
-    <ClCompile Include="src\core\features\hooks\hooks.cpp" />
+    <ClCompile Include="src\core\features\hooks\hooks.cpp">
+      <ObjectFileName>$(IntDir)core\features\hooks\</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="src\core\features\remotes\remotes.cpp" />
     <ClCompile Include="src\core\features\rspy\rspy.cpp" />
     <ClCompile Include="src\core\features\workspace\workspace_reader.cpp" />
