@@ -51,6 +51,22 @@ void ReleaseHttpClient(const std::string& scheme_host, std::unique_ptr<httplib::
     if (bucket.size() < kMaxPooledClientsPerHost)
         bucket.push_back(std::move(cli));
 }
+
+bool IsLuarmorUrl(const std::string& url)
+{
+    const auto p = module::core::environment::c_http::parse_url(url);
+    if (p.host.empty())
+        return false;
+    std::string host = p.host;
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    constexpr std::string_view kDomain = "luarmor.net";
+    constexpr std::string_view kSubdomain = ".luarmor.net";
+    if (host == kDomain)
+        return true;
+    return host.size() > kSubdomain.size() &&
+           host.compare(host.size() - kSubdomain.size(), kSubdomain.size(), kSubdomain) == 0;
+}
 } // namespace
 
 // static data member declared in http.hpp has to live in exactly one TU,
@@ -524,15 +540,24 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
     session_id_json[("GameId")] = game_id;
     session_id_json[("PlaceId")] = place_id;
 
+    const bool luarmorTarget = IsLuarmorUrl(url);
     headers.insert({("User-Agent"), ("Roblox/WinInet")});
     headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     headers.insert({("Roblox-Place-Id"), place_id});
     headers.insert({("Roblox-Game-Id"), game_id});
-    headers.insert({("Exploit-Identifier"), ("Orion")});
+    headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ("Orion")});
     headers.insert({("Exploit-Guid"), hwid});
     headers.insert({("Fingerprint"), hwid});
-    headers.insert({("Orion-Fingerprint"), hwid});
-    headers.insert({("Orion-User-Identifier"), hwid});
+    if (luarmorTarget)
+    {
+        headers.insert({("Seliware-Fingerprint"), hwid});
+        headers.insert({("Seliware-User-Identifier"), hwid});
+    }
+    else
+    {
+        headers.insert({("Orion-Fingerprint"), hwid});
+        headers.insert({("Orion-User-Identifier"), hwid});
+    }
     headers.insert({("Accept"), ("*/*")});
 
     return Yielding::YieldExecution(L,
@@ -683,8 +708,9 @@ inline int module::core::environment::c_http::request(lua_State* L)
         return false;
     };
 
+    const bool luarmorTarget = IsLuarmorUrl(url);
     if (!has_header(("User-Agent")))
-        headers.insert({("User-Agent"), ("Orion/1.0")});
+        headers.insert({("User-Agent"), luarmorTarget ? ("Seliware/1.0") : ("Orion/1.0")});
     if (!has_header(("Roblox-Session-Id")))
         headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     if (!has_header(("Roblox-Place-Id")))
@@ -692,15 +718,25 @@ inline int module::core::environment::c_http::request(lua_State* L)
     if (!has_header(("Roblox-Game-Id")))
         headers.insert({("Roblox-Game-Id"), game_id});
     if (!has_header(("Exploit-Identifier")))
-        headers.insert({("Exploit-Identifier"), ("Orion")});
+        headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ("Orion")});
     if (!has_header(("Exploit-Guid")))
         headers.insert({("Exploit-Guid"), hwid});
     if (!has_header(("Fingerprint")))
         headers.insert({("Fingerprint"), hwid});
-    if (!has_header(("Orion-Fingerprint")))
-        headers.insert({("Orion-Fingerprint"), hwid});
-    if (!has_header(("Orion-User-Identifier")))
-        headers.insert({("Orion-User-Identifier"), hwid});
+    if (luarmorTarget)
+    {
+        if (!has_header(("Seliware-Fingerprint")))
+            headers.insert({("Seliware-Fingerprint"), hwid});
+        if (!has_header(("Seliware-User-Identifier")))
+            headers.insert({("Seliware-User-Identifier"), hwid});
+    }
+    else
+    {
+        if (!has_header(("Orion-Fingerprint")))
+            headers.insert({("Orion-Fingerprint"), hwid});
+        if (!has_header(("Orion-User-Identifier")))
+            headers.insert({("Orion-User-Identifier"), hwid});
+    }
     if (!has_header(("Accept")))
         headers.insert({("Accept"), ("*/*")});
 
@@ -853,15 +889,24 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
     session_id_json[("GameId")] = game_id;
     session_id_json[("PlaceId")] = place_id;
 
+    const bool luarmorTarget = IsLuarmorUrl(url);
     headers.insert({("User-Agent"), ("Roblox/WinInet")});
     headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     headers.insert({("Roblox-Place-Id"), place_id});
     headers.insert({("Roblox-Game-Id"), game_id});
-    headers.insert({("Exploit-Identifier"), ("Orion")});
+    headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ("Orion")});
     headers.insert({("Exploit-Guid"), hwid});
     headers.insert({("Fingerprint"), hwid});
-    headers.insert({("Orion-Fingerprint"), hwid});
-    headers.insert({("Orion-User-Identifier"), hwid});
+    if (luarmorTarget)
+    {
+        headers.insert({("Seliware-Fingerprint"), hwid});
+        headers.insert({("Seliware-User-Identifier"), hwid});
+    }
+    else
+    {
+        headers.insert({("Orion-Fingerprint"), hwid});
+        headers.insert({("Orion-User-Identifier"), hwid});
+    }
     headers.insert({("Accept"), ("*/*")});
 
     return Yielding::YieldExecution(L,
