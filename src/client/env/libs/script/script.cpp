@@ -1945,7 +1945,7 @@ inline bool tableHasKeyTypes(lua_State* L, int tableIndex, int typesIndex)
             }
         }
 
-        lua_pop(L, 3);
+        lua_pop(L, 2);
     }
     return true;
 }
