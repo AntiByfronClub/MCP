@@ -206,6 +206,9 @@ static bool is_executor_state(lua_State* L)
 
     auto* data = static_cast<RobloxExtraSpace*>(L->userdata);
 
+    if (!data->Script.expired())
+        return false;
+
     if (Oth::g_inTrampoline.load(std::memory_order_acquire) && data->Capabilities != Shared::MaxCapabilities)
         return false;
 

@@ -467,6 +467,35 @@ int DispatchContinuation(lua_State* L, int status)
     return lua_gettop(L);
 }
 
+inline int HookCDispatcher(lua_State* L);
+
+static const char* strip_error_location(const char* msg, size_t len, size_t& outLen)
+{
+    outLen = len;
+    if (!msg)
+        return "";
+    const char* p = msg;
+    const char* end = msg + len;
+    while (p < end && *p != ':')
+        ++p;
+    if (p < end && *p == ':')
+    {
+        const char* digits = p + 1;
+        if (digits < end && *digits >= '0' && *digits <= '9')
+        {
+            while (digits < end && *digits >= '0' && *digits <= '9')
+                ++digits;
+            if (digits + 1 < end && digits[0] == ':' && digits[1] == ' ')
+            {
+                const char* rest = digits + 2;
+                outLen = static_cast<size_t>(end - rest);
+                return rest;
+            }
+        }
+    }
+    return msg;
+}
+
 static inline int call_referenced_function(lua_State* L, int ref)
 {
     lua_checkstack(L, 2);
@@ -477,7 +506,41 @@ static inline int call_referenced_function(lua_State* L, int ref)
     }
 
     lua_insert(L, 1);
-    luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
+
+    struct CallCtx
+    {
+        StkId func;
+    } ctx{L->base};
+    auto run = [](lua_State* L1, void* ud)
+    {
+        luaD_callint(L1, static_cast<CallCtx*>(ud)->func, LUA_MULTRET, lua_isyieldable(L1) != 0);
+    };
+    const int status = luaD_pcall(L, run, &ctx, savestack(L, ctx.func), 0);
+    if (status == 0 && isyielded(L))
+        return C_CALL_YIELD;
+    if (status != LUA_OK)
+    {
+        if (lua_isstring(L, -1))
+        {
+            size_t len = 0;
+            const char* err = lua_tolstring(L, -1, &len);
+            size_t strippedLen = 0;
+            const char* stripped = strip_error_location(err, len, strippedLen);
+            Closure* cur = curr_func(L);
+            const bool isNewCC = cur && cur->isC && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
+            if (isNewCC)
+            {
+                lua_pushlstring(L, stripped, strippedLen);
+            }
+            else
+            {
+                luaL_where(L, 1);
+                lua_pushlstring(L, stripped, strippedLen);
+                lua_concat(L, 2);
+            }
+        }
+        lua_error(L);
+    }
     int result = finish_yieldable_call(L);
     return result;
 }

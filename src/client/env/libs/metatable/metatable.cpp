@@ -59,6 +59,8 @@ int isreadonly(lua_State* L)
 
 int setrawmetatable(lua_State* L)
 {
+    if (lua_isnoneornil(L, 1))
+        luaL_argerror(L, 1, ("expected table or userdata, got nil"));
     luaL_checkany(L, 1);
     if (!lua_isnil(L, 2))
         luaL_checktype(L, 2, LUA_TTABLE);
@@ -152,6 +154,34 @@ static LuaTable* metatable_of(lua_State* L, int index)
 // closure in-place so sUNC's hookfunction/namecall detection and restores
 // see an untouched underlying closure while preserving L->namecall across
 // nested or yielding hooks.
+static const char* strip_error_location(const char* msg, size_t len, size_t& outLen)
+{
+    outLen = len;
+    if (!msg)
+        return "";
+    // Match "<source>:<digits>: <rest>"
+    const char* p = msg;
+    const char* end = msg + len;
+    while (p < end && *p != ':')
+        ++p;
+    if (p < end && *p == ':')
+    {
+        const char* digits = p + 1;
+        if (digits < end && *digits >= '0' && *digits <= '9')
+        {
+            while (digits < end && *digits >= '0' && *digits <= '9')
+                ++digits;
+            if (digits + 1 < end && digits[0] == ':' && digits[1] == ' ')
+            {
+                const char* rest = digits + 2;
+                outLen = static_cast<size_t>(end - rest);
+                return rest;
+            }
+        }
+    }
+    return msg;
+}
+
 static int NamecallWrapperCall(lua_State* L)
 {
     const int nargs = lua_gettop(L);
@@ -166,11 +196,35 @@ static int NamecallWrapperCall(lua_State* L)
     Closures::BeginNamecallFrame(L, current);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-    const int result = Closures::finish_yieldable_call(L);
-    if (result != C_CALL_YIELD)
-        Closures::EndNamecallFrame(L);
-    return result;
+
+    struct CallCtx
+    {
+        StkId func;
+    } ctx{L->base};
+    auto run = [](lua_State* L1, void* ud)
+    {
+        luaD_callint(L1, static_cast<CallCtx*>(ud)->func, LUA_MULTRET, lua_isyieldable(L1) != 0);
+    };
+    const int status = luaD_pcall(L, run, &ctx, savestack(L, ctx.func), 0);
+    if (status == 0 && isyielded(L))
+        return C_CALL_YIELD;
+
+    Closures::EndNamecallFrame(L);
+    if (status != LUA_OK)
+    {
+        if (lua_isstring(L, -1))
+        {
+            size_t len = 0;
+            const char* err = lua_tolstring(L, -1, &len);
+            size_t strippedLen = 0;
+            const char* stripped = strip_error_location(err, len, strippedLen);
+            luaL_where(L, 1);
+            lua_pushlstring(L, stripped, strippedLen);
+            lua_concat(L, 2);
+        }
+        lua_error(L);
+    }
+    return Closures::finish_yieldable_call(L);
 }
 
 inline int hookmetamethod(lua_State* L)

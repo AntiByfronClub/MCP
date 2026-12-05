@@ -950,10 +950,7 @@ int isscriptable(lua_State* L)
 
     uintptr_t inst = 0, prop = 0;
     if (!resolve_property(L, inst, prop) || !prop)
-    {
-        lua_pushboolean(L, false);
-        return 1;
-    }
+        luaL_error(L, ("Property '%s' does not exist"), prop_name);
 
     auto instIt = scriptable_overrides.find(inst);
     if (instIt != scriptable_overrides.end())
@@ -979,10 +976,7 @@ int setscriptable(lua_State* L)
 
     uintptr_t inst = 0, prop = 0;
     if (!resolve_property(L, inst, prop) || !prop)
-    {
-        lua_pushboolean(L, false);
-        return 1;
-    }
+        luaL_error(L, ("Property '%s' does not exist"), prop_name);
 
     bool wasScriptable = read_scriptable_flag(prop);
     auto instIt = scriptable_overrides.find(inst);
@@ -1009,11 +1003,7 @@ int setscriptable(lua_State* L)
 static const char* validate_instance_and_property_args(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TUSERDATA);
-    const char* tn = luaL_typename(L, 1);
-    const bool validObject =
-        tn && (std::strcmp(tn, ("Instance")) == 0 || std::strcmp(tn, ("EditableImage")) == 0 ||
-               std::strcmp(tn, ("EditableMesh")) == 0);
-    if (!validObject || lua_objlen(L, 1) < sizeof(uintptr_t))
+    if (lua_objlen(L, 1) < sizeof(uintptr_t))
         luaL_argerror(L, 1, ("Expected an Instance"));
 
     if (lua_type(L, 2) != LUA_TSTRING)

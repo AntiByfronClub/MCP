@@ -478,8 +478,7 @@ int GetObjects(lua_State* L)
 }
 int setfpscap(lua_State* L)
 {
-    luaL_checktype(L, 1, LUA_TNUMBER);
-    double fps = lua_tonumber(L, 1);
+    double fps = luaL_checknumber(L, 1);
     luaL_argcheck(L, std::isfinite(fps) && fps >= 0 && fps <= INT32_MAX, 1, "FPS cap is outside the supported range");
 
     // This build's native getter reads an int32 flag; zero selects its default.

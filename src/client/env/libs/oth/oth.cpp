@@ -124,7 +124,14 @@ static int tc_cont(lua_State* L, int status)
         CleanupTrampolineCallState(L, st);
     }
 
-    lua_pushboolean(L, status == LUA_OK);
+    if (status != LUA_OK)
+    {
+        lua_pushboolean(L, false);
+        lua_pushvalue(L, -2);
+        return 2;
+    }
+
+    lua_pushboolean(L, true);
     lua_insert(L, 1);
     return lua_gettop(L);
 }
@@ -910,51 +917,53 @@ int api_rh(lua_State* L)
 int tc(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TFUNCTION);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    if (lua_gettop(L) >= 3)
+        luaL_checktype(L, 3, LUA_TTABLE);
     const int top = lua_gettop(L);
 
     std::vector<FakeFrameInfo> fakeFrames;
-    if (top >= 2 && lua_istable(L, 2))
     {
         const int nFrames = static_cast<int>(lua_objlen(L, 2));
         for (int idx = 1; idx <= nFrames; ++idx)
         {
             lua_rawgeti(L, 2, idx);
-            if (lua_istable(L, -1))
+            if (!lua_istable(L, -1))
+                luaL_argerror(L, 2, ("fakeStack entries must be tables"));
+
+            FakeFrameInfo info;
+            lua_getfield(L, -1, "currentline");
+            if (!lua_isnumber(L, -1))
+                luaL_argerror(L, 2, ("fakeStack frame missing 'currentline' number"));
+            info.line = static_cast<int>(lua_tointeger(L, -1));
+            lua_pop(L, 1);
+            if (info.line < 2)
+                info.line = 2;
+
+            lua_getfield(L, -1, "name");
+            if (lua_isstring(L, -1))
+                info.name = lua_tostring(L, -1);
+            lua_pop(L, 1);
+
+            lua_getfield(L, -1, "func");
+            if (!lua_isfunction(L, -1))
+                luaL_argerror(L, 2, ("fakeStack frame missing 'func' function"));
+            lua_pushvalue(L, -1);
+            info.funcRef = lua_ref(L, -1);
+            lua_pop(L, 1);
+
+            if (info.name.empty() && info.funcRef != LUA_NOREF)
             {
-                FakeFrameInfo info;
-                lua_getfield(L, -1, "currentline");
-                if (lua_isnumber(L, -1))
-                    info.line = static_cast<int>(lua_tointeger(L, -1));
+                lua_Debug frameInfo;
+                lua_getref(L, info.funcRef);
+                if (lua_getinfo(L, -1, "n", &frameInfo) != 0 && frameInfo.name != nullptr)
+                    info.name = frameInfo.name;
                 lua_pop(L, 1);
-                if (info.line < 2)
-                    info.line = 2;
-
-                lua_getfield(L, -1, "name");
-                if (lua_isstring(L, -1))
-                    info.name = lua_tostring(L, -1);
-                lua_pop(L, 1);
-
-                lua_getfield(L, -1, "func");
-                if (lua_isfunction(L, -1))
-                {
-                    lua_pushvalue(L, -1);
-                    info.funcRef = lua_ref(L, -1);
-                }
-                lua_pop(L, 1);
-
-                if (info.name.empty() && info.funcRef != LUA_NOREF)
-                {
-                    lua_Debug frameInfo;
-                    lua_getref(L, info.funcRef);
-                    if (lua_getinfo(L, -1, "n", &frameInfo) != 0 && frameInfo.name != nullptr)
-                        info.name = frameInfo.name;
-                    lua_pop(L, 1);
-                }
-                if (info.name.empty())
-                    info.name = "FakeCaller";
-
-                fakeFrames.push_back(std::move(info));
             }
+            if (info.name.empty())
+                info.name = "FakeCaller";
+
+            fakeFrames.push_back(std::move(info));
             lua_pop(L, 1);
         }
     }
@@ -985,8 +994,22 @@ int tc(lua_State* L)
         lua_pop(L, 1);
 
         lua_rawgetfield(L, 3, "script");
-        if (lua_isuserdata(L, -1))
+        if (!lua_isnil(L, -1))
         {
+            if (!lua_isuserdata(L, -1))
+                luaL_argerror(L, 3, ("options.script must be a LuaSourceContainer"));
+            lua_getfield(L, -1, "IsA");
+            if (lua_isfunction(L, -1))
+            {
+                lua_pushvalue(L, -2);
+                lua_pushstring(L, "LuaSourceContainer");
+                const bool isScript = (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_toboolean(L, -1) != 0);
+                lua_pop(L, 1);
+                if (!isScript)
+                    luaL_argerror(L, 3, ("options.script must be a LuaSourceContainer"));
+            }
+            else
+                lua_pop(L, 1);
             lua_pushvalue(L, -1);
             scriptOptRef = lua_ref(L, -1);
         }
@@ -1008,7 +1031,7 @@ int tc(lua_State* L)
         st.oldIdentityCaps = st.identityThread->userdata->Capabilities;
         st.identityThread->userdata->Identity = requestedIdentity;
         st.identityThread->userdata->Capabilities =
-            requestedIdentity >= 7 ? MaxCapabilities : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&requestedIdentity));
+            requestedIdentity >= 7 ? MaxCapabilities : Roblox::GetCapabilities(&requestedIdentity);
         st.changedIdentity = true;
 
         const uintptr_t identityPtr =
@@ -1123,7 +1146,13 @@ int tc(lua_State* L)
         if (targetThread->userdata && !hasIdentityOpt)
             targetThread->userdata->Capabilities = savedTargetCapabilities;
         CleanupTrampolineCallState(L, st);
-        lua_pushboolean(L, status == LUA_OK);
+        if (status != LUA_OK)
+        {
+            lua_pushboolean(L, false);
+            lua_pushvalue(L, -2);
+            return 2;
+        }
+        lua_pushboolean(L, true);
         lua_insert(L, 1);
         return lua_gettop(L);
     }

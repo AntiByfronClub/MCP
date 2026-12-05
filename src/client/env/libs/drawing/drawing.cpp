@@ -978,12 +978,16 @@ int L_IsRenderObj(lua_State* L)
 
 int L_GetRenderProperty(lua_State* L)
 {
+    if (!IsDrawingUdata(L, 1))
+        luaL_argerror(L, 1, ("Drawing object expected"));
     const char* key = luaL_checkstring(L, 2);
     return PushProperty(L, ResolveObject(L, 1), key);
 }
 
 int L_SetRenderProperty(lua_State* L)
 {
+    if (!IsDrawingUdata(L, 1))
+        luaL_argerror(L, 1, ("Drawing object expected"));
     const char* key = luaL_checkstring(L, 2);
     AssignProperty(L, ResolveObject(L, 1), key, 3);
     return 0;
