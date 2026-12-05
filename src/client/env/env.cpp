@@ -888,65 +888,6 @@ pcall(function()
 end)
 )LUA";
 
-    // setstackhidden cannot be enforced by patching the VM here: the script
-    // state is Roblox's own Luau, so our fork's frame filter is never
-    // consulted. Wrap the three library functions that expose frames and
-    // decide visibility from a Lua-side set instead. Installed eagerly (not on
-    // first setstackhidden) so a reference captured before hiding - which is
-    // exactly what a probe does - is still the wrapper.
-    std::string hiddenFramesScript = R"LUA(
-pcall(function()
-    local raw_info, raw_tb = debug.info, debug.traceback
-    local ishidden = isstackhidden
-
-    -- Identity check only: isstackhidden takes a *function*, so it is immune
-    -- to the frame shifts that make level-based queries unreliable from
-    -- inside a wrapper.
-    local function hid(fn)
-        if fn == nil then return false end
-        local ok, v = pcall(ishidden, fn)
-        return ok and v == true
-    end
-
-    -- debug.info stays untouched on purpose: the executor itself (and several
-    -- detection tests) resolves a function by calling debug.info(1, "f") from a
-    -- compiled chunk, and a wrapper answers with the wrapper instead, which
-    -- broke hookfunction and getrawmetatable. Only the traceback is rewritten.
-    local info = raw_info
-
-    local function traceback(msg, level)
-        local any = false
-        for a = 1, 250 do
-            local fn = raw_info(a, "f")
-            if fn == nil then break end
-            if hid(fn) then any = true break end
-        end
-        if not any then return raw_tb(msg, level) end
-        local out = typeof(msg) == "string" and (msg .. "\n") or ""
-        for a = 1, 250 do
-            local fn = raw_info(a, "f")
-            if fn == nil then break end
-            if not hid(fn) then
-                local pos = raw_info(a, "sl")
-                if pos and pos ~= "" then out = out .. pos .. "\n" end
-            end
-        end
-        return out
-    end
-
-    -- debug is read-only in the game env; flip it just long enough to swap
-    -- the entries. setreadonly returns nothing, so always restore to true.
-    pcall(function() setreadonly(debug, false) end)
-    debug.info = info
-    debug.traceback = traceback
-    pcall(function() setreadonly(debug, true) end)
-
-    -- 'error' is intentionally left alone: it would have to walk the whole
-    -- stack for every raise, and skipping the source position is not worth
-    -- that cost on the hot path.
-end)
-)LUA";
-
     // Input through Roblox's own VirtualInputManager. Raw SendInput can only
     // reach a foreground window, and Windows refuses to let a background
     // process steal focus (SetForegroundWindow returns FALSE), so every click
@@ -1273,6 +1214,5 @@ end))LUA";
     task_scheduler::RequestExecution(signal);
     task_scheduler::RequestExecution(websocketScript);
     task_scheduler::RequestExecution(bannerScript);
-    task_scheduler::RequestExecution(hiddenFramesScript);
     ApplyLuauFlags();
 }

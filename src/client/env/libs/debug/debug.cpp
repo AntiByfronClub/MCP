@@ -1076,24 +1076,10 @@ void debug_library::initialize(lua_State* L)
 
     // Clone the shared Roblox debug table into a new table on the executor thread
     // so getrenv().debug is never mutated and game scripts cannot see exploit debug.* APIs.
+    // Preserve Roblox's native C debug.traceback directly: stubbing it or wrapping it
+    // in a Lua closure breaks callers (including Luarmor) that inspect traceback frames
+    // or verify debug.traceback is a C closure.
     lua_newtable(L);
-
-    // Roblox's debug.traceback() reports only the thread's own frames. Our
-    // detached callback threads get an extra caller frame from the task
-    // machinery, which Myriad mistakes for a synchronous callback. Emit the
-    // canonical two-line Roblox traceback for the no-argument form.
-    static auto debug_traceback_compat = [](lua_State* L) -> int
-    {
-        if (lua_gettop(L) == 0 || lua_isnil(L, 1))
-        {
-            lua_pushstring(L, "Stack Begin\nStack End");
-            return 1;
-        }
-
-        // Argument form (error handler): keep the message, no frame dump.
-        lua_settop(L, 1);
-        return 1;
-    };
     const int newDebugIdx = lua_gettop(L);
     lua_getglobal(L, ("debug"));
     if (lua_istable(L, -1))
@@ -1108,7 +1094,6 @@ void debug_library::initialize(lua_State* L)
     }
     lua_pop(L, 1);
     lua_setreadonly(L, -1, false);
-    Environment->make_table_function(L, "traceback", debug_traceback_compat, Debug::funcnameinc++);
     Environment->make_table_function(L, "getproto", Debug::debug_getproto, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getprotos"), Debug::debug_getprotos, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getstack"), Debug::debug_getstack, Debug::funcnameinc++);
@@ -1141,6 +1126,6 @@ void debug_library::initialize(lua_State* L)
     Environment->make_global(L, ("setupvalue"), Debug::debug_setupvalue, Debug::funcnameinc++);
     Environment->make_global(L, ("getupvalues"), Debug::debug_getupvalues, Debug::funcnameinc++);
     Environment->make_global(L, ("getinfo"), Debug::debug_getinfo, Debug::funcnameinc++);
+    lua_setreadonly(L, -1, true);
     lua_setglobal(L, ("debug"));
-    Closures::ensure_debug_info_hook(L);
 }

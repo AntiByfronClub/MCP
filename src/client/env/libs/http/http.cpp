@@ -658,7 +658,10 @@ inline int module::core::environment::c_http::request(lua_State* L)
         if (method == H_GET || method == H_HEAD)
             luaL_error(L, ("'Body' is not allowed for GET/HEAD requests"));
 
-        body = lua_tostring(L, -1);
+        size_t body_len = 0;
+        const char* body_ptr = lua_tolstring(L, -1, &body_len);
+        if (body_ptr)
+            body.assign(body_ptr, body_len);
     }
     lua_pop(L, 1);
 
@@ -790,7 +793,12 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
     url = lua_tostring(L, 1 + arg_offset);
 
     if (lua_isstring(L, 2 + arg_offset))
-        body = lua_tostring(L, 2 + arg_offset);
+    {
+        size_t body_len = 0;
+        const char* body_ptr = lua_tolstring(L, 2 + arg_offset, &body_len);
+        if (body_ptr)
+            body.assign(body_ptr, body_len);
+    }
 
     if (lua_isstring(L, 3 + arg_offset))
         content_type = lua_tostring(L, 3 + arg_offset);
