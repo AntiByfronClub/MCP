@@ -292,6 +292,109 @@ static std::mutex g_StepHookMutex;
 static int g_InitExceptionCount = 0;
 constexpr int kMaxInitExceptions = 3;
 
+static std::atomic<uint64_t> g_LastStepTickMs{0};
+static std::atomic<DWORD> g_StepThreadId{0};
+static std::atomic<const char*> g_StepPhase{"idle"};
+static std::atomic<bool> g_InStepHook{false};
+static std::atomic<bool> g_WatchdogStarted{false};
+
+static void DescribeAddress(uintptr_t addr, char* out, size_t outSize)
+{
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &mod) &&
+        mod)
+    {
+        char path[MAX_PATH]{};
+        GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        snprintf(out, outSize, "%s+0x%llX", base,
+                 static_cast<unsigned long long>(addr - reinterpret_cast<uintptr_t>(mod)));
+        return;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) && mbi.AllocationBase)
+    {
+        snprintf(out, outSize, "alloc(0x%p)+0x%llX", mbi.AllocationBase,
+                 static_cast<unsigned long long>(addr - reinterpret_cast<uintptr_t>(mbi.AllocationBase)));
+        return;
+    }
+    snprintf(out, outSize, "unknown");
+}
+
+static void StartHangWatchdogOnce()
+{
+    if (g_WatchdogStarted.exchange(true))
+        return;
+
+    std::thread(
+        []()
+        {
+            bool reported = false;
+            while (true)
+            {
+                Sleep(1000);
+                if (!Shared::IsInitializedOnGame || Shared::JobStepLocked)
+                {
+                    reported = false;
+                    continue;
+                }
+                const uint64_t last = g_LastStepTickMs.load(std::memory_order_acquire);
+                const uint64_t now = GetTickCount64();
+                if (last == 0 || now <= last)
+                {
+                    reported = false;
+                    continue;
+                }
+                const uint64_t stalledMs = now - last;
+                if (stalledMs < 3000)
+                {
+                    reported = false;
+                    continue;
+                }
+                if (reported)
+                    continue;
+                reported = true;
+
+                const DWORD tid = g_StepThreadId.load(std::memory_order_acquire);
+                const char* phase = g_StepPhase.load(std::memory_order_acquire);
+                const bool inHook = g_InStepHook.load(std::memory_order_acquire);
+
+                uintptr_t rip = 0;
+                uintptr_t rsp = 0;
+                char ripDesc[128] = "unavailable";
+                if (tid != 0)
+                {
+                    HANDLE hThread =
+                        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+                    if (hThread)
+                    {
+                        if (SuspendThread(hThread) != static_cast<DWORD>(-1))
+                        {
+                            CONTEXT ctx{};
+                            ctx.ContextFlags = CONTEXT_CONTROL;
+                            if (GetThreadContext(hThread, &ctx))
+                            {
+                                rip = static_cast<uintptr_t>(ctx.Rip);
+                                rsp = static_cast<uintptr_t>(ctx.Rsp);
+                                DescribeAddress(rip, ripDesc, sizeof(ripDesc));
+                            }
+                            ResumeThread(hThread);
+                        }
+                        CloseHandle(hThread);
+                    }
+                }
+
+                LOGF("Watchdog", "HANG DETECTED (%llums): phase=%s inStepHook=%d tid=%lu rip=0x%llX (%s) rsp=0x%llX",
+                     static_cast<unsigned long long>(stalledMs), phase ? phase : "null", inHook ? 1 : 0,
+                     static_cast<unsigned long>(tid), static_cast<unsigned long long>(rip), ripDesc,
+                     static_cast<unsigned long long>(rsp));
+            }
+        })
+        .detach();
+}
+
 void Reset()
 {
     Shared::JobStepLocked = true;
@@ -425,13 +528,17 @@ static bool InitializeGame()
 
 static bool ExecuteGameImpl()
 {
+    g_StepPhase.store("DrainExecutionQueue", std::memory_order_release);
     DrainExecutionQueue(Shared::ExploitThread);
 
     // UI callbacks are queued by the render thread and run here, on the thread
     // that owns the Lua state.
+    g_StepPhase.store("RunPendingCallbacks", std::memory_order_release);
     module::core::graphics::ui::c_ui::run_pending_callbacks(Shared::ExploitThread);
 
+    g_StepPhase.store("DrawingImmediate::Render", std::memory_order_release);
     DrawingImmediate::Render(Shared::ExploitThread);
+    g_StepPhase.store("Raknet", std::memory_order_release);
     if (!Raknet::hooked)
     {
         if (uintptr_t peerJob = task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameSend, 0))
@@ -441,7 +548,9 @@ static bool ExecuteGameImpl()
         Raknet::DiagScan(Shared::ExploitThread,
                          task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
     Raknet::ProcessCallbacks(Shared::ExploitThread);
+    g_StepPhase.store("Yielding::RunYield", std::memory_order_release);
     Yielding::RunYield();
+    g_StepPhase.store("ExecuteGameImpl_done", std::memory_order_release);
     return true;
 }
 
@@ -463,13 +572,19 @@ static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
     if (!Shared::OriginalStepFunction)
         return 0;
 
+    g_StepThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    g_LastStepTickMs.store(GetTickCount64(), std::memory_order_release);
+    g_InStepHook.store(true, std::memory_order_release);
+
     if (!Shared::JobStepLocked)
     {
+        g_StepPhase.store("wait_StepHookMutex", std::memory_order_release);
         std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
         if (!Shared::JobStepLocked)
         {
             if (!Shared::IsInitializedOnGame)
             {
+                g_StepPhase.store("InitializeGame", std::memory_order_release);
                 InitializeGame();
             }
             else
@@ -479,11 +594,17 @@ static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
         }
     }
 
-    return Shared::OriginalStepFunction(Job, Stats);
+    g_StepPhase.store("OriginalStepFunction", std::memory_order_release);
+    g_InStepHook.store(false, std::memory_order_release);
+    const uintptr_t res = Shared::OriginalStepFunction(Job, Stats);
+    g_LastStepTickMs.store(GetTickCount64(), std::memory_order_release);
+    g_StepPhase.store("between_steps", std::memory_order_release);
+    return res;
 }
 
 void task_scheduler::TeleportHandler()
 {
+    StartHangWatchdogOnce();
     constexpr size_t kJobVtableSlots = 9;
 
     while (true)

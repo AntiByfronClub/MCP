@@ -62,10 +62,29 @@ LogFileState MakeState()
         state.handle = CreateFileA(state.path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-
-        if (state.handle != INVALID_HANDLE_VALUE)
-            SetFilePointer(state.handle, 0, nullptr, FILE_END);
     }
+
+    // Fallback for manual-mapped DLLs or read-only directories: %LOCALAPPDATA%\Orion\Logs.log
+    if (state.handle == INVALID_HANDLE_VALUE)
+    {
+        char localAppData[MAX_PATH]{};
+        DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", localAppData, MAX_PATH);
+        if (len > 0 && len < MAX_PATH - 32)
+        {
+            char dirPath[MAX_PATH]{};
+            snprintf(dirPath, MAX_PATH, "%s\\Orion", localAppData);
+            CreateDirectoryA(dirPath, nullptr);
+            snprintf(state.path, MAX_PATH, "%s\\Logs.log", dirPath);
+            snprintf(state.prevPath, MAX_PATH, "%s\\Logs.prev.log", dirPath);
+
+            state.handle = CreateFileA(state.path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+    }
+
+    if (state.handle != INVALID_HANDLE_VALUE)
+        SetFilePointer(state.handle, 0, nullptr, FILE_END);
 
     return state;
 }
@@ -202,11 +221,8 @@ void Write(const char* text, int length)
     {
         DWORD written = 0;
         WriteFile(state.handle, text, static_cast<DWORD>(length), &written, nullptr);
-        if (++state.pendingWrites >= 64)
-        {
-            FlushFileBuffers(state.handle);
-            state.pendingWrites = 0;
-        }
+        FlushFileBuffers(state.handle);
+        state.pendingWrites = 0;
     }
     LeaveCriticalSection(&state.lock);
 }
