@@ -51,6 +51,8 @@ std::unordered_map<Closure*, NewCClosureRecord> NewCClosureRefs;
 std::unordered_set<Closure*> WrappedClosures;
 int LuaHookDispatcherRef = LUA_NOREF;
 std::unordered_map<lua_State*, std::vector<NamecallFrame>> NamecallFrames;
+static std::mutex NamecallFramesMutex;
+static std::atomic<int> ActiveNamecallFrameCount{0};
 std::unordered_map<void*, SignalRecord> SignalRecords;
 int DebugInfoOriginalRef = LUA_NOREF;
 int InvokeOriginalRef = LUA_NOREF;
@@ -132,7 +134,11 @@ void ResetLibraryState()
     NewCClosureRefs.clear();
     WrappedClosures.clear();
     LuaHookDispatcherRef = LUA_NOREF;
-    NamecallFrames.clear();
+    {
+        std::lock_guard<std::mutex> lk(NamecallFramesMutex);
+        NamecallFrames.clear();
+        ActiveNamecallFrameCount.store(0, std::memory_order_release);
+    }
     SignalRecords.clear();
     InvokeOriginalRef = LUA_NOREF;
     InvokeHookInstalled = false;
@@ -340,6 +346,9 @@ inline void ReleaseNamecallFrame(lua_State* L, const NamecallFrame& frame)
 
 bool RestoreNamecallAtom(lua_State* L)
 {
+    if (ActiveNamecallFrameCount.load(std::memory_order_acquire) <= 0)
+        return false;
+    std::lock_guard<std::mutex> lk(NamecallFramesMutex);
     auto found = NamecallFrames.find(L);
     if (found == NamecallFrames.end())
         return false;
@@ -353,6 +362,7 @@ bool RestoreNamecallAtom(lua_State* L)
         {
             ReleaseNamecallFrame(L, *it);
             it = frames.erase(it);
+            ActiveNamecallFrameCount.fetch_sub(1, std::memory_order_release);
         }
         else
             ++it;
@@ -369,6 +379,9 @@ bool RestoreNamecallAtom(lua_State* L)
 void UpdateNamecallAtom(lua_State* L, TString* atom)
 {
     L->namecall = atom;
+    if (ActiveNamecallFrameCount.load(std::memory_order_acquire) <= 0)
+        return;
+    std::lock_guard<std::mutex> lk(NamecallFramesMutex);
     auto found = NamecallFrames.find(L);
     if (found == NamecallFrames.end() || found->second.empty())
         return;
@@ -389,30 +402,46 @@ void UpdateNamecallAtom(lua_State* L, TString* atom)
 
 void BeginNamecallFrame(lua_State* L, Closure* target)
 {
-    auto& frames = NamecallFrames[L];
-    const int depth = int(L->ci - L->base_ci);
-    while (!frames.empty() && frames.back().Depth >= depth)
+    bool overflow = false;
     {
-        ReleaseNamecallFrame(L, frames.back());
-        frames.pop_back();
+        std::lock_guard<std::mutex> lk(NamecallFramesMutex);
+        auto& frames = NamecallFrames[L];
+        const int depth = int(L->ci - L->base_ci);
+        while (!frames.empty() && frames.back().Depth >= depth)
+        {
+            ReleaseNamecallFrame(L, frames.back());
+            frames.pop_back();
+            ActiveNamecallFrameCount.fetch_sub(1, std::memory_order_release);
+        }
+        if (frames.size() >= 128)
+        {
+            overflow = true;
+        }
+        else
+        {
+            NamecallFrame frame{depth, target, L->namecall};
+            lua_pushthread(L);
+            frame.ThreadRef = lua_ref(L, -1);
+            lua_pop(L, 1);
+            if (frame.Atom)
+            {
+                lua_pushlstring(L, frame.Atom->data, frame.Atom->len);
+                frame.AtomRef = lua_ref(L, -1);
+                lua_pop(L, 1);
+            }
+            frames.push_back(frame);
+            ActiveNamecallFrameCount.fetch_add(1, std::memory_order_release);
+        }
     }
-    if (frames.size() >= 128)
+    if (overflow)
         luaL_error(L, "namecall hook nesting limit exceeded");
-    NamecallFrame frame{depth, target, L->namecall};
-    lua_pushthread(L);
-    frame.ThreadRef = lua_ref(L, -1);
-    lua_pop(L, 1);
-    if (frame.Atom)
-    {
-        lua_pushlstring(L, frame.Atom->data, frame.Atom->len);
-        frame.AtomRef = lua_ref(L, -1);
-        lua_pop(L, 1);
-    }
-    frames.push_back(frame);
 }
 
 void EndNamecallFrame(lua_State* L)
 {
+    if (ActiveNamecallFrameCount.load(std::memory_order_acquire) <= 0)
+        return;
+    std::lock_guard<std::mutex> lk(NamecallFramesMutex);
     auto found = NamecallFrames.find(L);
     if (found == NamecallFrames.end())
         return;
@@ -423,7 +452,9 @@ void EndNamecallFrame(lua_State* L)
     L->namecall = frames.back().Atom;
     ReleaseNamecallFrame(L, frames.back());
     frames.pop_back();
-    RestoreNamecallAtom(L);
+    ActiveNamecallFrameCount.fetch_sub(1, std::memory_order_release);
+    if (frames.empty())
+        NamecallFrames.erase(found);
 }
 
 int DispatchContinuation(lua_State* L, int status)

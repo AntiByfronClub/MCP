@@ -209,6 +209,10 @@ static bool is_executor_state(lua_State* L)
     if (Shared::ExploitThread && L == Shared::ExploitThread)
         return true;
 
+    // Parallel Actor game scripts live in a separate VM; skip main-VM closure set lookups.
+    if (Shared::RobloxState && L->global != Shared::RobloxState->global)
+        return false;
+
     // A destroyed game LocalScript also has data->Script.expired() == true;
     // identify executor threads by capabilities or executor-tagged callstack frames.
     if (L->ci && L->base_ci)
@@ -485,7 +489,7 @@ int namecall_hook(lua_State* L)
         }
     }
 
-    if (!has_hooked_c_closure())
+    if (!has_hooked_c_closure() || (Shared::RobloxState && L->global != Shared::RobloxState->global))
         return original_namecall(L);
 
     // A shared method hook applies to every caller of that closure, including
