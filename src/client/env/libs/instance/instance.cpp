@@ -50,11 +50,13 @@ int Instance::getinstances(lua_State* L)
     lua_createtable(L, 4096, 0);
     int resultIdx = lua_gettop(L);
     int index = 0;
+    std::unordered_set<const void*> seen;
 
     lua_pushvalue(L, LUA_REGISTRYINDEX);
     lua_pushlightuserdata(L, reinterpret_cast<void*>(Roblox::InstanceBridge::UintPtr));
     lua_rawget(L, -2);
 
+    std::vector<int> nilParentRefs;
     if (lua_istable(L, -1))
     {
         lua_pushnil(L);
@@ -65,8 +67,21 @@ int Instance::getinstances(lua_State* L)
                 const char* tn = luaL_typename(L, -1);
                 if (tn && strcmp(tn, ("Instance")) == 0)
                 {
-                    lua_pushvalue(L, -1);
-                    lua_rawseti(L, resultIdx, ++index);
+                    if (seen.insert(lua_touserdata(L, -1)).second)
+                    {
+                        lua_pushvalue(L, -1);
+                        lua_rawseti(L, resultIdx, ++index);
+
+                        lua_getfield(L, -1, ("Parent"));
+                        const bool isNilParent = lua_isnil(L, -1);
+                        lua_pop(L, 1);
+                        if (isNilParent)
+                        {
+                            lua_pushvalue(L, -1);
+                            nilParentRefs.push_back(lua_ref(L, -1));
+                            lua_pop(L, 1);
+                        }
+                    }
                 }
             }
             lua_pop(L, 1);
@@ -74,26 +89,50 @@ int Instance::getinstances(lua_State* L)
     }
     lua_pop(L, 2);
 
-    lua_getglobal(L, ("game"));
-    if (!lua_isnil(L, -1))
+    auto collectDescendants = [&](int instIdx)
     {
-        bool found = false;
-        for (int i = 1; i <= index; ++i)
+        lua_getfield(L, instIdx, ("GetDescendants"));
+        if (lua_isfunction(L, -1))
         {
-            lua_rawgeti(L, resultIdx, i);
-            if (lua_rawequal(L, -1, -2))
+            lua_pushvalue(L, instIdx);
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
             {
-                found = true;
-                lua_pop(L, 1);
-                break;
+                const int n = static_cast<int>(lua_objlen(L, -1));
+                for (int i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(L, -1, i);
+                    if (lua_type(L, -1) == LUA_TUSERDATA && seen.insert(lua_touserdata(L, -1)).second)
+                        lua_rawseti(L, resultIdx, ++index);
+                    else
+                        lua_pop(L, 1);
+                }
             }
             lua_pop(L, 1);
         }
-        if (!found)
+        else
+        {
+            lua_pop(L, 1);
+        }
+    };
+
+    for (int ref : nilParentRefs)
+    {
+        lua_getref(L, ref);
+        if (lua_type(L, -1) == LUA_TUSERDATA)
+            collectDescendants(lua_gettop(L));
+        lua_pop(L, 1);
+        lua_unref(L, ref);
+    }
+
+    lua_getglobal(L, ("game"));
+    if (!lua_isnil(L, -1))
+    {
+        if (seen.insert(lua_touserdata(L, -1)).second)
         {
             lua_pushvalue(L, -1);
             lua_rawseti(L, resultIdx, ++index);
         }
+        collectDescendants(lua_gettop(L));
     }
     lua_pop(L, 1);
 

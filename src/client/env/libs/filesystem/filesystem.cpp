@@ -978,7 +978,7 @@ static int PublishCustomAsset(lua_State* L, const wchar_t* path)
     char exePath[MAX_PATH];
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     auto base = std::filesystem::path(exePath).parent_path();
-    auto assetDir = base / ("content") / randomFolder;
+    auto assetDir = base / ("content") / ("textures") / randomFolder;
 
     if (!std::filesystem::exists(assetDir))
         std::filesystem::create_directories(assetDir);
@@ -1009,7 +1009,7 @@ static int PublishCustomAsset(lua_State* L, const wchar_t* path)
     if (ec)
         return Err(L, ("failed to copy asset"));
 
-    lua_pushstring(L, (std::string(("rbxasset://")) + randomFolder + ("/") + hashedName).c_str());
+    lua_pushstring(L, (std::string(("rbxasset://textures/")) + randomFolder + ("/") + hashedName).c_str());
     return 1;
 }
 

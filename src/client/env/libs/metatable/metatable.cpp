@@ -92,8 +92,13 @@ int setrawmetatable(lua_State* L)
         lua_pop(L, 1);
     }
 
+    const bool wasReadonly = lua_istable(L, 1) && lua_getreadonly(L, 1);
+    if (wasReadonly)
+        lua_setreadonly(L, 1, 0);
     lua_settop(L, 2);
     lua_setmetatable(L, 1);
+    if (wasReadonly)
+        lua_setreadonly(L, 1, 1);
     lua_pushvalue(L, 1);
     return 1;
 }

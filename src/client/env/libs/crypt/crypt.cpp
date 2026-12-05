@@ -1029,9 +1029,19 @@ inline int lz4decompress(lua_State* L)
 {
     size_t len = 0;
     const char* data = luaL_checklstring(L, 1, &len);
+    const bool hasSize = lua_gettop(L) >= 2 && !lua_isnil(L, 2);
+    lua_Integer targetSize = 0;
+    if (hasSize)
+    {
+        targetSize = luaL_checkinteger(L, 2);
+        if (targetSize < 0)
+            luaL_argerror(L, 2, ("size must be non-negative"));
+    }
     std::string out;
     if (!lz4_decompress_block(reinterpret_cast<const uint8_t*>(data), len, out))
         luaL_error(L, ("invalid lz4 data"));
+    if (hasSize && static_cast<size_t>(targetSize) < out.size())
+        luaL_error(L, ("lz4decompress: decompressed size exceeds target size"));
     lua_pushlstring(L, out.data(), out.size());
     return 1;
 }

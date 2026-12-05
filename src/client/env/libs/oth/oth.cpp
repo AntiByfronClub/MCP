@@ -1033,7 +1033,7 @@ int tc(lua_State* L)
     }
 
     st.identityThread = targetThread ? targetThread : L;
-    if (hasIdentityOpt && st.identityThread->userdata)
+    if (hasIdentityOpt && !targetThread && st.identityThread->userdata)
     {
         st.oldIdentity = st.identityThread->userdata->Identity;
         st.oldIdentityCaps = st.identityThread->userdata->Capabilities;

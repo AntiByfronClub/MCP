@@ -495,7 +495,13 @@ static void ThrowFormattedDispatcherError(lua_State* L)
         const char* stripped = strip_error_location(err, len, strippedLen);
         const bool hadLocation = (stripped != err);
         Closure* cur = curr_func(L);
-        const bool isNewCC = cur && cur->isC && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
+        bool isHookedTarget = false;
+        if (cur)
+        {
+            std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+            isHookedTarget = HookRecords.contains(cur);
+        }
+        const bool isNewCC = cur && cur->isC && !isHookedTarget && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
         if (isNewCC)
         {
             lua_pushlstring(L, stripped, strippedLen);
@@ -580,12 +586,13 @@ static inline int call_referenced_function(lua_State* L, int ref)
         lua_insert(L, 1);
 
         const int ciDepth = int(L->ci - L->base_ci);
-        PushBuiltinPcallFrame(L, ciDepth);
         luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
         if (isyielded(L) || L->status == SCHEDULED_REENTRY || L->status == LUA_YIELD || L->status == LUA_BREAK)
+        {
+            PushBuiltinPcallFrame(L, ciDepth);
             return C_CALL_YIELD;
+        }
 
-        PopBuiltinPcallFrameIfMatch(L, ciDepth);
         const bool ok = lua_gettop(L) >= 1 && lua_toboolean(L, 1) != 0;
         if (lua_gettop(L) >= 1)
             lua_remove(L, 1);
