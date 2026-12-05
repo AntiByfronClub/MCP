@@ -824,6 +824,7 @@ int tc(lua_State* L)
     // 1=fn, 2=fakeStack, 3=options, 4..=args
     int fakeLine = 0;
     int fakeFuncRef = LUA_NOREF;
+    std::string fakeName;
     if (top >= 2 && lua_istable(L, 2))
     {
         lua_rawgeti(L, 2, 1);
@@ -834,6 +835,10 @@ int tc(lua_State* L)
             lua_getfield(L, -1, "currentline");
             if (lua_isnumber(L, -1))
                 fakeLine = (int)lua_tointeger(L, -1);
+            lua_pop(L, 1);
+            lua_getfield(L, -1, "name");
+            if (lua_isstring(L, -1))
+                fakeName = lua_tostring(L, -1);
             lua_pop(L, 1);
             lua_getfield(L, -1, "func");
             if (lua_isfunction(L, -1))
@@ -850,10 +855,12 @@ int tc(lua_State* L)
         // fakeStack[1]
     }
     int oldIdentity = -1;
+    uint64_t oldIdentityCaps = 0;
     bool changedIdentity = false;
     lua_State* targetThread = nullptr;
     lua_State* identityThread = L;
     bool requestedGameThread = false;
+    bool hasCustomEnv = false;
     if (top >= 3 && lua_istable(L, 3))
     {
         lua_rawgetfield(L, 3, "thread");
@@ -869,11 +876,8 @@ int tc(lua_State* L)
         lua_pop(L, 1);
         lua_rawgetfield(L, 3, "env");
         if (lua_istable(L, -1))
-            lua_setfenv(L, 1);
-
-        // consumes the env table
-        else
-            lua_pop(L, 1);
+            hasCustomEnv = true;
+        lua_pop(L, 1);
         lua_rawgetfield(L, 3, "identity");
         if (lua_isnumber(L, -1))
         {
@@ -884,6 +888,7 @@ int tc(lua_State* L)
             {
                 int identity = (int)lua_tointeger(L, -1);
                 oldIdentity = identityThread->userdata->Identity;
+                oldIdentityCaps = identityThread->userdata->Capabilities;
                 identityThread->userdata->Identity = identity;
                 identityThread->userdata->Capabilities =
                     identity >= 7 ? MaxCapabilities : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&identity));
@@ -894,50 +899,32 @@ int tc(lua_State* L)
     }
     if (fakeLine < 2)
         fakeLine = 2;
-    const char* name = "FakeCaller";
-    if (fakeFuncRef != LUA_NOREF)
+    const char* name = fakeName.empty() ? "FakeCaller" : fakeName.c_str();
+    if (fakeName.empty() && fakeFuncRef != LUA_NOREF)
     {
         lua_Debug frameInfo;
         lua_getref(L, fakeFuncRef);
-        const int infoOk = lua_getinfo(L, -lua_gettop(L), "n", &frameInfo);
+        const int infoOk = lua_getinfo(L, -1, "n", &frameInfo);
         if (infoOk != 0 && frameInfo.name != NULL)
-            name = frameInfo.name;
+        {
+            fakeName = frameInfo.name;
+            name = fakeName.c_str();
+        }
         lua_pop(L, 1);
     }
 
-    // The callback frame is the one genv's wrapped debug.info resolves to
-    // once the supplied fake caller is "on the stack". Give that real
-    // function the fake caller's compiler name and requested line.
-    TString* debugName = luaS_newlstr(L, name, strlen(name));
     Closure* callback = clvalue(luaA_toobject(L, 1));
-    if (callback && !callback->isC && callback->l.p)
+    LuaTable* savedCallbackEnv = callback ? callback->env : nullptr;
+    if (hasCustomEnv && top >= 3 && lua_istable(L, 3))
     {
-        Proto* p = callback->l.p;
-        p->debugname = debugName;
-        luaC_objbarrier(L, p, debugName);
-        p->linedefined = fakeLine;
-        if (p->lineinfo)
-        {
-            if (!p->abslineinfo)
-                p->abslineinfo = luaM_newarray(L, 1, int, p->memcat);
-            if (p->abslineinfo)
-            {
-                p->linegaplog2 = 31;
-                for (int i = 0; i < p->sizelineinfo; ++i)
-                    p->lineinfo[i] = 0;
-                p->abslineinfo[0] = fakeLine;
-            }
-        }
+        lua_rawgetfield(L, 3, "env");
+        if (lua_istable(L, -1))
+            lua_setfenv(L, 1);
+        else
+            lua_pop(L, 1);
     }
     if (fakeFuncRef != LUA_NOREF)
         lua_unref(L, fakeFuncRef);
-
-    // With options.thread the callback runs on the supplied game thread,
-    // but a suspended thread's CallInfo chain no longer contains its
-    // script frames. Give the callback a real environment whose `script`
-    // field is that thread's owning Instance, so getcallingscript resolves
-    // the same script a native call from that thread would report.
-    LuaTable* savedCallbackEnv = callback ? callback->env : nullptr;
     uint64_t savedTargetCapabilities =
         targetThread && targetThread->userdata ? targetThread->userdata->Capabilities : 0;
     int scriptEnvRef = LUA_NOREF;
@@ -1052,16 +1039,19 @@ int tc(lua_State* L)
         targetThread->userdata->Capabilities = savedTargetCapabilities;
     if (scriptEnvRef != LUA_NOREF)
     {
-        if (callback)
-        {
-            callback->env = savedCallbackEnv;
-            if (savedCallbackEnv)
-                luaC_objbarrier(L, callback, savedCallbackEnv);
-        }
         lua_unref(L, scriptEnvRef);
     }
+    if (callback && (hasCustomEnv || scriptEnvRef != LUA_NOREF))
+    {
+        callback->env = savedCallbackEnv;
+        if (savedCallbackEnv)
+            luaC_objbarrier(L, callback, savedCallbackEnv);
+    }
     if (changedIdentity && identityThread && identityThread->userdata)
+    {
         identityThread->userdata->Identity = oldIdentity;
+        identityThread->userdata->Capabilities = oldIdentityCaps;
+    }
     lua_pushboolean(L, status == LUA_OK);
     lua_insert(L, 1);
     return lua_gettop(L);

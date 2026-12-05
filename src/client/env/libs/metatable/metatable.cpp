@@ -60,9 +60,10 @@ int isreadonly(lua_State* L)
 int setrawmetatable(lua_State* L)
 {
     luaL_checkany(L, 1);
-    luaL_checktype(L, 2, LUA_TTABLE);
+    if (!lua_isnil(L, 2))
+        luaL_checktype(L, 2, LUA_TTABLE);
 
-    if (lua_isuserdata(L, 1) && !lua_getreadonly(L, 2) && lua_getmetatable(L, 1))
+    if (lua_isuserdata(L, 1) && lua_istable(L, 2) && !lua_getreadonly(L, 2) && lua_getmetatable(L, 1))
     {
         static const char* const preserved[] = {"__namecall", "__newindex"};
 
@@ -154,8 +155,7 @@ static LuaTable* metatable_of(lua_State* L, int index)
 static int NamecallWrapperCall(lua_State* L)
 {
     const int nargs = lua_gettop(L);
-    const char* tn = nargs >= 1 ? luaL_typename(L, 1) : nullptr;
-    if (nargs < 1 || !tn || std::strcmp(tn, ("Instance")) != 0 || !lua_namecallatom(L, nullptr))
+    if (nargs < 1 || !lua_namecallatom(L, nullptr))
     {
         Closure* orig = clvalue(index2addr(L, lua_upvalueindex(2)));
         if (orig && orig->isC && orig->c.f)
@@ -214,7 +214,7 @@ inline int hookmetamethod(lua_State* L)
                 Closures::UnhideClosure(L, clvalue(&target->c.upvals[0]));
             }
             lua_pushvalue(L, 3);
-            lua_setfield(L, mt_idx, "__namecall");
+            lua_rawsetfield(L, mt_idx, "__namecall");
         }
         else
         {
@@ -224,7 +224,7 @@ inline int hookmetamethod(lua_State* L)
             lua_pushcclosurek(L, NamecallWrapperCall, nullptr, 2, Closures::DispatchContinuation);
             Closure* wrapper = clvalue(luaA_toobject(L, -1));
             Closures::HideClosure(L, wrapper);
-            lua_setfield(L, mt_idx, "__namecall");
+            lua_rawsetfield(L, mt_idx, "__namecall");
         }
 
         lua_setreadonly(L, mt_idx, wasReadOnly);

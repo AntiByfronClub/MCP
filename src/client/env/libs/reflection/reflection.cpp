@@ -539,10 +539,46 @@ ScopedScriptable::ScopedScriptable(lua_State* L, int udIndex, const char* propNa
     Descriptor = prop;
     OriginalFlags = flags;
     Applied = true;
+
+    if (propIt->second)
+    {
+        constexpr int BinaryStringType = 30;
+        constexpr int SharedStringType = 63;
+        constexpr int StringType = 6;
+        const uintptr_t typeDescriptor = seh_read_ptr(prop + ClientOffsets::Property::TypeInfo);
+        if (typeDescriptor && Checker::CheckPointer(typeDescriptor))
+        {
+            const uintptr_t typeAddr = typeDescriptor + ClientOffsets::TypeInfo::TypeNum;
+            int origType = -1;
+            if (read_value(typeAddr, origType) && (origType == BinaryStringType || origType == SharedStringType))
+            {
+                __try
+                {
+                    *reinterpret_cast<int*>(typeAddr) = StringType;
+                    TypeAddress = typeAddr;
+                    OriginalType = origType;
+                    TypeChanged = true;
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                }
+            }
+        }
+    }
 }
 
 ScopedScriptable::~ScopedScriptable() noexcept
 {
+    if (TypeChanged && TypeAddress)
+    {
+        __try
+        {
+            *reinterpret_cast<int*>(TypeAddress) = OriginalType;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
     if (Applied)
         seh_write_u32(Descriptor + Offsets::Instance::PropertyDescriptorBitFlags, OriginalFlags);
 }
@@ -778,14 +814,6 @@ bool push_property_value_direct_impl(lua_State* L, void* getset, void* inst, uin
             lua_pushnumber(L, reinterpret_cast<Fn>(getter_addr)(getset, inst));
             return true;
         }
-        case 29:
-        {
-            using Fn = void(__fastcall*)(void*, void*, void*);
-            uint64_t tmp[4] = {};
-            reinterpret_cast<Fn>(getter_addr)(getset, tmp, inst);
-            lua_pushinteger(L, static_cast<int>(static_cast<uint32_t>(tmp[0])));
-            return true;
-        }
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -948,6 +976,7 @@ static const char* validate_instance_and_property_args(lua_State* L)
 int gethiddenproperty(lua_State* L)
 {
     constexpr int BinaryStringType = 30;
+    constexpr int SharedStringType = 63;
     constexpr int StringType = 6;
 
     const char* propertyName = validate_instance_and_property_args(L);
@@ -996,7 +1025,7 @@ int gethiddenproperty(lua_State* L)
         *reinterpret_cast<uint32_t*>(flagsAddress) = originalFlags | 0x10;
         flagsChanged = true;
 
-        if (originalType == BinaryStringType && typeAddress)
+        if ((originalType == BinaryStringType || originalType == SharedStringType) && typeAddress)
         {
             *reinterpret_cast<int*>(typeAddress) = StringType;
             typeChanged = true;

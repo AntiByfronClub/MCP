@@ -181,83 +181,49 @@ int Instance::getnilinstances(lua_State* L)
 
 int Instance::isnetworkowner(lua_State* L)
 {
-
     if (!L || !lua_isuserdata(L, 1))
     {
         lua_pushboolean(L, 0);
         return 1;
     }
 
-    lua_getfield(L, 1, ("Name"));
-    if (lua_isstring(L, -1))
-    {
-        const char* name = lua_tostring(L, -1);
-        if (name && strcmp(name, ("HumanoidRootPart")) == 0)
-        {
-            lua_pop(L, 1);
-            lua_pushboolean(L, 1);
-            return 1;
-        }
-    }
-    lua_pop(L, 1);
-
-    lua_getfield(L, 1, ("ClassName"));
-    if (!lua_isstring(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-
-    const char* cn = lua_tostring(L, -1);
-    if (!cn)
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pop(L, 1);
-
-    if (strcmp(cn, ("BasePart")) != 0 && strcmp(cn, ("Part")) != 0 && strcmp(cn, ("MeshPart")) != 0 &&
-        strcmp(cn, ("UnionOperation")) != 0)
+    const char* tn = luaL_typename(L, 1);
+    if (!tn || strcmp(tn, ("Instance")) != 0)
     {
         lua_pushboolean(L, 0);
         return 1;
     }
 
-    lua_getfield(L, 1, ("GetNetworkOwner"));
+    lua_getfield(L, 1, ("IsA"));
     if (!lua_isfunction(L, -1))
     {
         lua_pop(L, 1);
         lua_pushboolean(L, 0);
         return 1;
     }
-
     lua_pushvalue(L, 1);
-    if (lua_pcall(L, 1, 1, 0) != 0)
+    lua_pushstring(L, ("BasePart"));
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_toboolean(L, -1))
     {
         lua_pop(L, 1);
         lua_pushboolean(L, 0);
         return 1;
     }
+    lua_pop(L, 1);
 
-    lua_getglobal(L, ("game"));
-    lua_getfield(L, -1, ("GetService"));
-    lua_pushvalue(L, -2);
-    lua_pushstring(L, ("Players"));
-
-    if (lua_pcall(L, 2, 1, 0) != 0)
+    lua_getfield(L, 1, ("Anchored"));
+    const bool anchored = lua_isboolean(L, -1) && lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    if (anchored)
     {
-        lua_pop(L, 3);
         lua_pushboolean(L, 0);
         return 1;
     }
 
-    lua_getfield(L, -1, ("LocalPlayer"));
-    bool is_owner = lua_rawequal(L, -1, -4);
-
-    lua_pop(L, 4);
-    lua_pushboolean(L, is_owner ? 1 : 0);
+    lua_getfield(L, 1, ("ReceiveAge"));
+    const bool owned = lua_isnumber(L, -1) && lua_tonumber(L, -1) == 0.0;
+    lua_pop(L, 1);
+    lua_pushboolean(L, owned ? 1 : 0);
     return 1;
 }
 

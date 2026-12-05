@@ -850,8 +850,6 @@ static int PushOldTrampoline(lua_State* L, int oldIdx)
         std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
         Shared::ExecutorClosures.insert(tramp);
     }
-    if (Environment)
-        Environment->function_array.push_back(tramp);
 
     return 1;
 }
@@ -879,10 +877,23 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
         luaL_error(L, ("hookfunction: target is protected"));
 
     // Hooking a C builtin requires disabling safeenv fastcalls on this thread's
-    // globals so LOP_FASTCALL routes through the hooked closure instead of the
-    // VM's inline builtin table.
+    // globals and active Lua frames so LOP_FASTCALL routes through the hooked
+    // closure instead of the VM's inline builtin table.
     if (target->isC)
+    {
         lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
+        if (L->global && L->global->mainthread && L->global->mainthread->gt)
+            L->global->mainthread->gt->safeenv = 0;
+        for (CallInfo* ci = L->ci; ci >= L->base_ci; --ci)
+        {
+            if (ci->func && ttisfunction(ci->func))
+            {
+                Closure* frameCl = clvalue(ci->func);
+                if (frameCl && frameCl->env)
+                    frameCl->env->safeenv = 0;
+            }
+        }
+    }
 
     // Lazily install debug.info / debug.traceback wrappers in-place so game
     // scripts cannot see hook frames without changing closure identity or C-stack depth.
@@ -1394,7 +1405,6 @@ int newcclosure(lua_State* L)
         std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
         Shared::ExecutorClosures.insert(wrapper);
     }
-    Environment->function_array.push_back(wrapper);
     return 1;
 }
 
@@ -1602,8 +1612,10 @@ static int debug_info_wrapper(lua_State* L)
                     if (ttisfunction(frame->func))
                     {
                         Closure* body = clvalue(frame->func);
-                        if (body && body->isC && body->c.f == Oth::tc &&
-                            Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine))
+                        const bool isTrampolineFrame =
+                            (body && body->isC && body->c.f == Oth::tc) ||
+                            (L1 != L && frame == L1->base_ci);
+                        if (isTrampolineFrame && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine))
                         {
                             hasFakeFrame = true;
                             if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
@@ -2811,8 +2823,13 @@ bool IsExecutorClosure(Closure* closure)
     if (!closure)
         return false;
 
-    if (Shared::ExecutorClosures.contains(closure) || WrappedClosures.contains(closure) ||
-        NewCClosureRefs.contains(closure) || HookRecords.contains(closure))
+    {
+        std::shared_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        if (Shared::ExecutorClosures.contains(closure))
+            return true;
+    }
+
+    if (WrappedClosures.contains(closure) || NewCClosureRefs.contains(closure) || HookRecords.contains(closure))
     {
         return true;
     }
@@ -2825,17 +2842,8 @@ bool IsExecutorClosure(Closure* closure)
         return true;
     }
 
-    for (Closure* registered : Environment->function_array)
-    {
-        if (!registered)
-            continue;
-
-        if (registered == closure)
-            return true;
-
-        if (registered->isC && registered->c.f == closure->c.f)
-            return true;
-    }
+    if (Environment->IsTrackedCFunction(closure->c.f))
+        return true;
 
     return false;
 }

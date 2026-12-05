@@ -132,6 +132,15 @@ inline std::unordered_set<std::uintptr_t> g_fired_connections;
 // :Disconnect() disabled the connection but left it in the engine's slot list,
 // so getconnections kept returning it. Remember the pointer (scoped to the
 // current state generation) and skip it everywhere connections are listed.
+struct DisabledSlotState
+{
+    std::uintptr_t weakObj;
+    lua_State* thread;
+    std::int32_t origFuncId;
+    std::int32_t noopFuncId;
+};
+
+inline std::unordered_map<std::uintptr_t, DisabledSlotState> g_disabled_slot_funcs;
 inline std::unordered_set<std::uintptr_t> g_disconnected_connections;
 inline uint64_t g_disconnected_generation = 0;
 
@@ -141,6 +150,7 @@ static bool connection_is_disconnected(std::uintptr_t connection)
     if (generation != g_disconnected_generation)
     {
         g_disconnected_connections.clear();
+        g_disabled_slot_funcs.clear();
         g_disconnected_generation = generation;
         return false;
     }
@@ -230,8 +240,20 @@ static Closure* get_connection_function(std::uintptr_t weak_obj)
     };
 
     std::int32_t function_id = 0;
-    if (signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id), &function_id,
-                         sizeof(function_id)))
+    for (const auto& kv : g_disabled_slot_funcs)
+    {
+        if (kv.second.weakObj == weak_obj && kv.second.origFuncId > 0)
+        {
+            function_id = kv.second.origFuncId;
+            break;
+        }
+    }
+    if (function_id <= 0)
+    {
+        signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id), &function_id,
+                         sizeof(function_id));
+    }
+    if (function_id > 0)
     {
         if (auto cl = try_get_closure(function_id))
         {
@@ -265,6 +287,9 @@ static connection_struct* get_con_from_table(lua_State* L, int idx)
 static bool con_enabled(connection_struct* con)
 {
     if (!con || !con->connection)
+        return false;
+    connection_is_disconnected(0);
+    if (g_disabled_slot_funcs.count(con->connection) > 0)
         return false;
     std::uintptr_t val = 0;
     signal_safe_read(reinterpret_cast<void*>(con->connection + ConnOffsets::Connection::enabled), &val, sizeof(val));
@@ -434,9 +459,59 @@ static int conn_disable(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
     auto* con = get_con_from_table(L, 1);
-    if (con && con->connection)
-        set_enabled(con, 0);
+    if (!con || !con->connection)
+        return 0;
+
+    connection_is_disconnected(0);
+    if (g_disabled_slot_funcs.count(con->connection) > 0)
+        return 0;
+
+    const auto weak_obj = get_weak_object_ptr(con->connection);
+    lua_State* thread = weak_obj ? get_connection_thread(weak_obj) : nullptr;
+    if (weak_obj && thread)
+    {
+        std::int32_t origFuncId = 0;
+        if (signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id), &origFuncId,
+                             sizeof(origFuncId)) &&
+            origFuncId > 0)
+        {
+            lua_pushcfunction(thread, conn_noop, ("Connection.DisabledNoop"));
+            const std::int32_t noopFuncId = lua_ref(thread, -1);
+            lua_pop(thread, 1);
+            if (noopFuncId > 0 &&
+                signal_safe_write(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id),
+                                  &noopFuncId, sizeof(noopFuncId)))
+            {
+                g_disabled_slot_funcs[con->connection] = {weak_obj, thread, origFuncId, noopFuncId};
+                return 0;
+            }
+            if (noopFuncId > 0)
+                lua_unref(thread, noopFuncId);
+        }
+    }
+
+    set_enabled(con, 0);
     return 0;
+}
+
+static void restore_disabled_slot(std::uintptr_t connection)
+{
+    auto it = g_disabled_slot_funcs.find(connection);
+    if (it == g_disabled_slot_funcs.end())
+        return;
+
+    const DisabledSlotState state = it->second;
+    g_disabled_slot_funcs.erase(it);
+
+    if (state.weakObj && IsPtrValid(state.weakObj) && state.origFuncId > 0)
+    {
+        signal_safe_write(reinterpret_cast<void*>(state.weakObj + ConnOffsets::SlotWrapper::function_id),
+                          &state.origFuncId, sizeof(state.origFuncId));
+    }
+    if (state.thread && IsPtrValid(reinterpret_cast<std::uintptr_t>(state.thread)) && state.noopFuncId > 0)
+    {
+        lua_unref(state.thread, state.noopFuncId);
+    }
 }
 
 static int conn_disconnect(lua_State* L)
@@ -445,10 +520,11 @@ static int conn_disconnect(lua_State* L)
     auto* con = get_con_from_table(L, 1);
     if (!con || !con->connection)
         return 0;
+    connection_is_disconnected(0); // refresh the generation scoped set
+    restore_disabled_slot(con->connection);
     set_enabled(con, 0);
     con->IsValid = false;
 
-    connection_is_disconnected(0); // refresh the generation scoped set
     g_disconnected_connections.insert(con->connection);
     const auto cached = g_connection_cache.find(con->connection);
     if (cached != g_connection_cache.end())
@@ -464,8 +540,17 @@ static int conn_enable(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
     auto* con = get_con_from_table(L, 1);
-    if (con && con->connection)
-        set_enabled(con, con->oldEnabled ? con->oldEnabled : 1);
+    if (!con || !con->connection)
+        return 0;
+
+    connection_is_disconnected(0);
+    if (g_disabled_slot_funcs.count(con->connection) > 0)
+    {
+        restore_disabled_slot(con->connection);
+        return 0;
+    }
+
+    set_enabled(con, con->oldEnabled ? con->oldEnabled : 1);
     return 0;
 }
 
@@ -2232,6 +2317,7 @@ int getsignalwhitelist(lua_State* L)
         {("TriggerEnded"), ("ProximityPrompt")},
         {("MouseClick"), ("ClickDetector")},
         {("RightMouseClick"), ("ClickDetector")},
+        {("MouseActionReplicated"), ("ClickDetector")},
     };
 
     for (auto& sig : signals)

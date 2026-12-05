@@ -565,6 +565,7 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
 
     if (!strcmp(key, ("Visible")))
     {
+        luaL_checktype(L, vidx, LUA_TBOOLEAN);
         o->visible = lua_toboolean(L, vidx) != 0;
         return;
     }
@@ -586,12 +587,11 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
     if (!strcmp(key, ("Color")))
     {
         float r = o->r, g = o->g, b = o->b;
-        if (ReadColor3(L, vidx, r, g, b))
-        {
-            o->r = r;
-            o->g = g;
-            o->b = b;
-        }
+        if (!ReadColor3(L, vidx, r, g, b))
+            luaL_argerror(L, vidx, ("Color3 expected"));
+        o->r = r;
+        o->g = g;
+        o->b = b;
         return;
     }
 
@@ -600,12 +600,14 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
     case Kind::Line:
         if (!strcmp(key, ("From")))
         {
-            ReadVector2(L, vidx, o->fromX, o->fromY);
+            if (!ReadVector2(L, vidx, o->fromX, o->fromY))
+                luaL_argerror(L, vidx, ("Vector2 expected"));
             return;
         }
         if (!strcmp(key, ("To")))
         {
-            ReadVector2(L, vidx, o->toX, o->toY);
+            if (!ReadVector2(L, vidx, o->toX, o->toY))
+                luaL_argerror(L, vidx, ("Vector2 expected"));
             return;
         }
         break;
@@ -794,6 +796,7 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
     default:
         break;
     }
+    luaL_error(L, ("'%s' is not a valid member of Drawing"), key ? key : (""));
 }
 
 bool Finite2(float x, float y)

@@ -6,7 +6,9 @@
 #include <luacode.h>
 #include <lualib.h>
 
+#include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class EnvironmentAPI
@@ -14,9 +16,12 @@ class EnvironmentAPI
   public:
     int func_id_counter = 0;
     std::vector<Closure*> function_array;
+    std::shared_mutex c_functions_mutex;
+    std::unordered_set<lua_CFunction> c_functions;
 
     // Track a closure as executor-owned
     void TrackClosure(Closure* c);
+    bool IsTrackedCFunction(lua_CFunction f);
 
     // Register a global function with SEH guard
     // Usage: Environment->make_global(L, funcname, myFunc, funcnameinc++);

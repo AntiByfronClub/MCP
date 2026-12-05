@@ -502,9 +502,10 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
         url = lua_tostring(L, 1);
     }
 
+    const int urlIndex = lua_isstring(L, 1) ? 1 : 2;
     if (url.find(("http://")) != 0 && url.find(("https://")) != 0)
     {
-        luaL_argerror(L, 2, ("invalid protocol (expected 'http' or 'https')"));
+        luaL_argerror(L, urlIndex, ("invalid protocol (expected 'http' or 'https')"));
         return 0;
     }
 
@@ -514,7 +515,6 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
         return 0;
     }
 
-    const int urlIndex = lua_isstring(L, 1) ? 1 : 2;
     const bool noCache = lua_toboolean(L, urlIndex + 1) != 0;
 
     if (!noCache)
@@ -581,7 +581,7 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
                                                 return 2;
                                             }
 
-                                            if (result.status_code != 200)
+                                            if (result.status_code < 200 || result.status_code >= 300)
                                             {
                                                 lua_pushnil(L);
                                                 lua_pushfstring(L, ("HTTP %d"), result.status_code);

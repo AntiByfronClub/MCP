@@ -17,13 +17,23 @@ void EnvironmentAPI::TrackClosure(Closure* c)
 {
     if (!c)
         return;
-    Shared::ExecutorClosures.insert(c);
-    for (Closure* existing : function_array)
     {
-        if (existing == c)
-            return;
+        std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.insert(c);
     }
-    function_array.push_back(c);
+    if (c->isC && c->c.f)
+    {
+        std::unique_lock<std::shared_mutex> lk(c_functions_mutex);
+        c_functions.insert(c->c.f);
+    }
+}
+
+bool EnvironmentAPI::IsTrackedCFunction(lua_CFunction f)
+{
+    if (!f)
+        return false;
+    std::shared_lock<std::shared_mutex> lk(c_functions_mutex);
+    return c_functions.contains(f);
 }
 static void PushNativeFunction(lua_State* L, lua_CFunction func, const char* debugname)
 {
@@ -74,8 +84,15 @@ void EnvironmentAPI::make_aliases(lua_State* L, lua_CFunction func, int id, std:
 }
 void EnvironmentAPI::ResetState()
 {
-    Shared::ExecutorClosures.clear();
+    {
+        std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.clear();
+    }
     function_array.clear();
+    {
+        std::unique_lock<std::shared_mutex> lk(c_functions_mutex);
+        c_functions.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(Shared::YieldQueueMutex);
         std::queue<std::function<void()>> empty;
@@ -814,6 +831,7 @@ do
         local closed = makeEvent()
 
         local socket = {}
+        socket.IsClosed = false
         socket.OnMessage = messages.Event
         socket.OnClose = closed.Event
 
@@ -829,6 +847,7 @@ do
         end
 
         function socket.Close(self)
+            socket.IsClosed = true
             __ws_close(id)
         end
 
@@ -846,6 +865,7 @@ do
                 end
 
                 if done then
+                    socket.IsClosed = true
                     closed:Fire()
                     break
                 end

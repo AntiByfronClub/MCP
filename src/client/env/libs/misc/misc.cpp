@@ -1000,18 +1000,20 @@ int clearteleportqueue(lua_State*)
 int gethui(lua_State* L)
 {
     static int hiddenGuiRef = LUA_NOREF;
+    static uint64_t hiddenGuiGeneration = 0;
+
+    const uint64_t generation = Shared::StateGeneration.load();
+    if (hiddenGuiGeneration != generation)
+    {
+        hiddenGuiRef = LUA_NOREF;
+        hiddenGuiGeneration = generation;
+    }
 
     if (hiddenGuiRef != LUA_NOREF)
     {
         lua_getref(L, hiddenGuiRef);
         if (lua_isuserdata(L, -1))
-        {
-            lua_getfield(L, -1, ("Parent"));
-            const bool stillParented = !lua_isnil(L, -1);
-            lua_pop(L, 1);
-            if (stillParented)
-                return 1;
-        }
+            return 1;
         lua_pop(L, 1);
         lua_unref(L, hiddenGuiRef);
         hiddenGuiRef = LUA_NOREF;
@@ -1031,21 +1033,6 @@ int gethui(lua_State* L)
 
     lua_pushstring(L, ("OrionHiddenGui"));
     lua_setfield(L, guiIdx, ("Name"));
-
-    lua_getglobal(L, ("game"));
-    lua_getfield(L, -1, ("GetService"));
-    lua_pushvalue(L, -2);
-    lua_pushstring(L, ("CoreGui"));
-    if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_isuserdata(L, -1))
-    {
-        lua_settop(L, 0);
-        lua_pushnil(L);
-        return 1;
-    }
-    const int coreGuiIdx = lua_gettop(L);
-
-    lua_pushvalue(L, coreGuiIdx);
-    lua_setfield(L, guiIdx, ("Parent"));
 
     lua_pushvalue(L, guiIdx);
     hiddenGuiRef = lua_ref(L, -1);

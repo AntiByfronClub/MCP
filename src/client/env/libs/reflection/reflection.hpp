@@ -53,6 +53,9 @@ struct ScopedScriptable
     uintptr_t Descriptor = 0;
     uint32_t OriginalFlags = 0;
     bool Applied = false;
+    uintptr_t TypeAddress = 0;
+    int OriginalType = -1;
+    bool TypeChanged = false;
 
     ScopedScriptable(lua_State* L, int udIndex, const char* propName) noexcept;
     ~ScopedScriptable() noexcept;

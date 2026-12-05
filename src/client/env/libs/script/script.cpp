@@ -530,6 +530,41 @@ bool IsModuleScriptValue(lua_State* L, int index)
     return isModule;
 }
 
+static bool IsModuleScriptLoaded(uintptr_t scriptAddr) noexcept
+{
+    if (!scriptAddr)
+        return false;
+
+    __try
+    {
+        const uintptr_t inlineRecord = scriptAddr + ClientOffsets::ModuleScript::VmSlotRecord;
+        const uint8_t inlineState = *reinterpret_cast<const uint8_t*>(inlineRecord + ClientOffsets::ModuleState::State);
+        const uintptr_t inlineVm = *reinterpret_cast<const uintptr_t*>(inlineRecord + ClientOffsets::ModuleState::Vm);
+        if (inlineState == ClientOffsets::ModuleState::Loaded && inlineVm != 0)
+            return true;
+
+        const uintptr_t mapBase = scriptAddr + ClientOffsets::ModuleScript::VmSlotMap;
+        const uintptr_t count = *reinterpret_cast<const uintptr_t*>(mapBase + ClientOffsets::ModuleStateMap::Count);
+        if (count > 0 && count < 4096)
+        {
+            uintptr_t node = *reinterpret_cast<const uintptr_t*>(mapBase + ClientOffsets::ModuleStateMap::ListHead);
+            for (uintptr_t i = 0; i < count && node; ++i)
+            {
+                const uintptr_t rec = node + ClientOffsets::ModuleStateMap::NodeRecord;
+                const uint8_t state = *reinterpret_cast<const uint8_t*>(rec + ClientOffsets::ModuleState::State);
+                const uintptr_t vm = *reinterpret_cast<const uintptr_t*>(rec + ClientOffsets::ModuleState::Vm);
+                if (state == ClientOffsets::ModuleState::Loaded && vm != 0)
+                    return true;
+                node = *reinterpret_cast<const uintptr_t*>(node + ClientOffsets::ModuleStateMap::NodeNext);
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return false;
+}
+
 int getloadedmodules(lua_State* L)
 {
     const bool includeCore = lua_gettop(L) >= 1 && lua_toboolean(L, 1);
@@ -561,6 +596,37 @@ int getloadedmodules(lua_State* L)
 
                       if (isdead(cL->global, pGcObj))
                           return false;
+
+                      if (pGcObj->gch.tt == LUA_TUSERDATA)
+                      {
+                          cL->top->value.gc = pGcObj;
+                          cL->top->tt = LUA_TUSERDATA;
+                          ++cL->top;
+
+                          const char* tn = luaL_typename(cL, -1);
+                          if (tn && strcmp(tn, ("Instance")) == 0 && lua_objlen(cL, -1) >= sizeof(uintptr_t))
+                          {
+                              const uintptr_t script_addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(cL, -1));
+                              if (script_addr && !c->seenScripts.count(script_addr))
+                              {
+                                  lua_getfield(cL, -1, ("ClassName"));
+                                  const char* className = lua_isstring(cL, -1) ? lua_tostring(cL, -1) : nullptr;
+                                  const bool isModule = className && strcmp(className, ("ModuleScript")) == 0;
+                                  lua_pop(cL, 1);
+
+                                  if (isModule && IsModuleScriptLoaded(script_addr) &&
+                                      (c->includeCore || !ScriptUnderCore(cL, lua_gettop(cL), c->anchors)))
+                                  {
+                                      c->seenScripts.insert(script_addr);
+                                      lua_rawseti(cL, -2, ++c->itemsFound);
+                                      return false;
+                                  }
+                              }
+                          }
+                          lua_pop(cL, 1);
+                          return false;
+                      }
+
                       if (pGcObj->gch.tt != LUA_TFUNCTION)
                           return false;
 

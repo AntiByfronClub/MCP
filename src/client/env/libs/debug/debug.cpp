@@ -354,26 +354,20 @@ int debug_getconstant(lua_State* L)
 {
     const auto idx = luaL_checkinteger(L, 2);
     const auto Func = header_get_function(L);
+    if (Func->isC)
+        luaL_argerror(L, 1, ("function has no constants"));
     const auto p = (Proto*)Func->l.p;
-    const auto level = -lua_gettop(L);
-    if (p->sizek <= 0)
-    {
-        lua_pushnil(L);
-        return 1;
-    }
-    lua_Debug ar;
-    if (!lua_getinfo(L, level, ("f"), &ar))
-        luaL_error(L, ("invalid level"));
-    if (!(idx >= 1 && idx <= p->sizek))
-    {
+    if (!p || p->sizek <= 0)
+        luaL_argerror(L, 1, ("function has no constants"));
+    if (idx < 1 || idx > p->sizek)
         luaL_argerror(L, 2, ("index out of range"));
-    }
     const auto k = &p->k[idx - 1];
     if (k->tt == LUA_TNIL || k->tt == LUA_TTABLE || k->tt == LUA_TFUNCTION)
     {
         lua_pushnil(L);
         return 1;
     }
+    luaC_threadbarrier(L);
     luaA_pushvalue(L, k);
     return 1;
 }
@@ -740,23 +734,59 @@ int debug_getstack(lua_State* L)
 }
 int debug_setstack(lua_State* L)
 {
+    int arg = 0;
+    lua_State* target = L;
+    if (lua_isthread(L, 1))
+    {
+        target = lua_tothread(L, 1);
+        if (!target)
+            luaL_argerror(L, 1, ("invalid thread"));
+        arg = 1;
+    }
+
     int level = 0;
     CallInfo* ci = nullptr;
     Closure* closure = nullptr;
-    if (!resolve_stack_target(L, 1, level, ci, closure))
-        return 0;
-    const auto idx = luaL_checkinteger(L, 2) - 1;
-    const int frame_size = stack_frame_size(L, ci, closure);
+    if (arg == 0)
+    {
+        if (!resolve_stack_target(L, 1, level, ci, closure))
+            return 0;
+    }
+    else
+    {
+        level = luaL_checkinteger(L, arg + 1);
+        ci = resolve_visible_stack_level(target, level);
+        if (!ci)
+            luaL_argerror(L, arg + 1, ("level out of range"));
+        if (ci < target->base_ci || ci > target->ci)
+            luaL_error(L, ("invalid callinfo"));
+        if (!ci->func || !ttisfunction(ci->func))
+            luaL_argerror(L, arg + 1, ("not a function"));
+        closure = clvalue(ci->func);
+        if (!closure || closure->isC)
+            luaL_argerror(L, arg + 1, ("luau function expected"));
+        if (!ci->base || !ci->top)
+            luaL_error(L, ("callinfo base/top is null"));
+    }
+
+    const auto idx = luaL_checkinteger(L, arg + 2) - 1;
+    luaL_checkany(L, arg + 3);
+    const int frame_size = stack_frame_size(target, ci, closure);
     if (idx >= frame_size || idx < 0)
     {
-        luaL_argerror(L, 2, ("index out of range"));
+        luaL_argerror(L, arg + 2, ("index out of range"));
     }
-    const TValue* new_value = luaA_toobject(L, 3);
+    StkId slot = ci->base + idx;
+    if (slot < target->stack || slot >= target->stack + target->stacksize)
+    {
+        luaL_argerror(L, arg + 2, ("index out of range"));
+    }
+    const TValue* new_value = luaA_toobject(L, arg + 3);
     if (!new_value)
     {
-        luaL_argerror(L, 3, ("invalid value"));
+        luaL_argerror(L, arg + 3, ("invalid value"));
     }
-    setobj2s(L, ci->base + idx, new_value);
+    setobj2s(target, slot, new_value);
     return 0;
 }
 int debug_getinfo(lua_State* L)
