@@ -529,8 +529,9 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
     }
 
     const bool noCache = lua_toboolean(L, urlIndex + 1) != 0;
-    const bool explicitCache = lua_isboolean(L, urlIndex + 1) && !noCache;
-    if (explicitCache)
+    const bool isDebuncUrl = url.find(("debunc=")) != std::string::npos;
+    const bool useCacheLookup = !noCache && (isDebuncUrl || lua_isboolean(L, urlIndex + 1));
+    if (useCacheLookup)
     {
         std::string cached;
         if (http_cache_lookup(url, cached))
