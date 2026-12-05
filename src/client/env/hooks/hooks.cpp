@@ -12,6 +12,7 @@
 #include <lgc.h>
 
 #include <cstring>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -192,12 +193,7 @@ static inline std::string_view sanitize_key_view(const char* str, size_t len, st
 
 static inline bool has_hooked_c_closure()
 {
-    for (const auto& entry : Closures::HookRecords)
-    {
-        if (entry.first && entry.first->isC)
-            return true;
-    }
-    return false;
+    return Closures::HookedCClosureCount.load(std::memory_order_acquire) > 0;
 }
 
 static bool is_executor_state(lua_State* L)
@@ -227,9 +223,11 @@ static bool is_executor_state(lua_State* L)
                 if (cl->l.p && cl->l.p->userdata == &Shared::MaxCapabilities)
                     return true;
             }
-            else if (Shared::ExecutorClosures.contains(cl))
+            else
             {
-                return true;
+                std::shared_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+                if (Shared::ExecutorClosures.contains(cl))
+                    return true;
             }
         }
     }
@@ -456,7 +454,12 @@ int namecall_hook(lua_State* L)
         if (push_executor_method(L, key))
         {
             Closure* method = clvalue(luaA_toobject(L, -1));
-            if (Closures::HookRecords.contains(method))
+            bool isHooked = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(Closures::HookRecordsMutex);
+                isHooked = Closures::HookRecords.contains(method);
+            }
+            if (isHooked)
             {
                 lua_insert(L, 1);
                 luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
@@ -514,7 +517,12 @@ int namecall_hook(lua_State* L)
     if (lua_isfunction(L, -1))
     {
         Closure* method = clvalue(luaA_toobject(L, -1));
-        if (Closures::HookRecords.contains(method))
+        bool isHooked = false;
+        {
+            std::shared_lock<std::shared_mutex> lk(Closures::HookRecordsMutex);
+            isHooked = Closures::HookRecords.contains(method);
+        }
+        if (isHooked)
         {
             lua_insert(L, 1);
             luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);

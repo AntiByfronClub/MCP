@@ -325,7 +325,10 @@ void Reset()
         std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
         Shared::ExecutionRequests.clear();
     }
-    Shared::ExecutorClosures.clear();
+    {
+        std::unique_lock<std::shared_mutex> lock(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.clear();
+    }
     Raknet::ResetHook(false);
 
     // ImGui belongs to the render thread; this runs on the game thread.

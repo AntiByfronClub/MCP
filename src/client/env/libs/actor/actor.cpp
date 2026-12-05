@@ -866,32 +866,48 @@ int get_comm_channel(lua_State* L)
 
     int commId = (int)lua_tointeger(L, 1);
 
-    std::lock_guard<std::mutex> lock(commMutex);
-    auto it = commIdToData.find(commId);
-    if (it == commIdToData.end())
+    int mainChannelRef = LUA_NOREF;
+    int existingProxyRef = LUA_NOREF;
+    bool isSameVm = false;
     {
-        lua_pushnil(L);
-        return 1;
-    }
-
-    // Same VM as creator — return ref directly
-    if (L->global == it->second.mainL->global)
-    {
-        lua_getref(L, it->second.channelRef);
-        return 1;
-    }
-
-    // Check if this Actor VM already has a subscriber proxy
-    for (const auto& sub : it->second.subscribers)
-    {
-        if (sub.L && sub.L->global == L->global && sub.proxyRef != LUA_NOREF)
+        std::lock_guard<std::mutex> lock(commMutex);
+        auto it = commIdToData.find(commId);
+        if (it == commIdToData.end())
         {
-            lua_getref(L, sub.proxyRef);
+            lua_pushnil(L);
             return 1;
+        }
+        if (L->global == it->second.mainL->global)
+        {
+            isSameVm = true;
+            mainChannelRef = it->second.channelRef;
+        }
+        else
+        {
+            for (const auto& sub : it->second.subscribers)
+            {
+                if (sub.L && sub.L->global == L->global && sub.proxyRef != LUA_NOREF)
+                {
+                    existingProxyRef = sub.proxyRef;
+                    break;
+                }
+            }
         }
     }
 
-    // Different VM (Actor thread) — return proxy table with BOTH .Event and :Fire
+    if (isSameVm)
+    {
+        lua_getref(L, mainChannelRef);
+        return 1;
+    }
+
+    if (existingProxyRef != LUA_NOREF)
+    {
+        lua_getref(L, existingProxyRef);
+        return 1;
+    }
+
+    // Different VM (Actor thread) — build proxy table OUTSIDE commMutex so lua_pcall never holds lock
     lua_newtable(L);
     const int proxyIdx = lua_gettop(L);
 
@@ -932,7 +948,12 @@ int get_comm_channel(lua_State* L)
     lua_pop(L, 1);
 
     lua_State* actorMain = (L && L->global && L->global->mainthread) ? L->global->mainthread : L;
-    it->second.subscribers.push_back({actorMain, actorSignalRef, proxyRef, false});
+    {
+        std::lock_guard<std::mutex> lock(commMutex);
+        auto it = commIdToData.find(commId);
+        if (it != commIdToData.end())
+            it->second.subscribers.push_back({actorMain, actorSignalRef, proxyRef, false});
+    }
     return 1;
 }
 

@@ -3,7 +3,9 @@
 #include <lobject.h>
 #include <lstate.h>
 
+#include <atomic>
 #include <cstdint>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -99,6 +101,8 @@ struct HiddenLevel
 
 extern int funcnameinc;
 extern std::unordered_map<Closure*, HookRecord> HookRecords;
+extern std::shared_mutex HookRecordsMutex;
+extern std::atomic<int> HookedCClosureCount;
 extern std::unordered_map<Proto*, int> HookProtoRecords;
 extern std::unordered_map<Proto*, ProtoHookBackup> HookedProtos;
 extern std::unordered_map<Proto*, Proto*> ClonedProtoOrigins;

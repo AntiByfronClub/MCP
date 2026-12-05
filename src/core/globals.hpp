@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <queue>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #ifndef WIN32_LEAN_AND_MEAN
@@ -58,6 +59,7 @@ inline std::mutex YieldQueueMutex;
 inline std::filesystem::path workspace_folder;
 inline std::filesystem::path autoexecute_folder;
 inline std::unordered_set<Closure*> ExecutorClosures;
+inline std::shared_mutex ExecutorClosuresMutex;
 
 inline std::atomic_bool JobStepLocked{true};
 inline std::mutex JobHookMutex;

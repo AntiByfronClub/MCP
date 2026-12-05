@@ -31,6 +31,19 @@ namespace Closures
 {
 int funcnameinc = 0;
 std::unordered_map<Closure*, HookRecord> HookRecords;
+std::shared_mutex HookRecordsMutex;
+std::atomic<int> HookedCClosureCount{0};
+
+static void SyncHookedCClosureCountLocked()
+{
+    int count = 0;
+    for (const auto& entry : HookRecords)
+    {
+        if (entry.first && entry.first->isC)
+            ++count;
+    }
+    HookedCClosureCount.store(count, std::memory_order_release);
+}
 std::unordered_map<Proto*, int> HookProtoRecords;
 std::unordered_map<Proto*, ProtoHookBackup> HookedProtos;
 std::unordered_map<Proto*, Proto*> ClonedProtoOrigins;
@@ -108,7 +121,11 @@ inline std::unordered_map<Closure*, void*> HiddenClosureOrigEnvs;
 
 void ResetLibraryState()
 {
-    HookRecords.clear();
+    {
+        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        HookRecords.clear();
+        HookedCClosureCount.store(0, std::memory_order_release);
+    }
     HookProtoRecords.clear();
     HookedProtos.clear();
     ClonedProtoOrigins.clear();
@@ -483,7 +500,11 @@ Closure* clone_closure(lua_State* L, Closure* source)
         snapshot.OriginalRef = retain(snapshot.OriginalRef);
         snapshot.HookRef = retain(snapshot.HookRef);
         snapshot.PreserveFrameIdentity = false;
-        HookRecords[clone] = snapshot;
+        {
+            std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+            HookRecords[clone] = snapshot;
+            SyncHookedCClosureCountLocked();
+        }
         lua_pop(L, 1);
     }
     return clone;
@@ -790,7 +811,10 @@ static int PushOldTrampoline(lua_State* L, int oldIdx)
 
     Closure* tramp = clvalue(index2addr(L, trampIdx));
     HideClosure(L, tramp);
-    Shared::ExecutorClosures.insert(tramp);
+    {
+        std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.insert(tramp);
+    }
     if (Environment)
         Environment->function_array.push_back(tramp);
 
@@ -832,7 +856,13 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     ensure_debug_traceback_hook(L);
     ensure_error_hook(L);
 
-    HookRecord& record = HookRecords[target];
+    HookRecord* recordPtr = nullptr;
+    {
+        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        recordPtr = &HookRecords[target];
+        SyncHookedCClosureCountLocked();
+    }
+    HookRecord& record = *recordPtr;
     if (record.TargetRef == LUA_NOREF)
     {
         push_closure(L, target);
@@ -924,8 +954,15 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
 
             lua_unref(L, record.OriginalRef);
             lua_unref(L, record.TargetRef);
-            HookRecords.erase(target);
-            Shared::ExecutorClosures.erase(target);
+            {
+                std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+                HookRecords.erase(target);
+                SyncHookedCClosureCountLocked();
+            }
+            {
+                std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+                Shared::ExecutorClosures.erase(target);
+            }
 
             return 1;
         }
@@ -1052,7 +1089,10 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
         lua_pop(L, 1); // loader closure
     }
 
-    Shared::ExecutorClosures.insert(target);
+    {
+        std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.insert(target);
+    }
     HideClosure(L, hook);
     auto wrappedHookForHide = NewCClosureRefs.find(hook);
     if (wrappedHookForHide != NewCClosureRefs.end() && wrappedHookForHide->second.FunctionRef != LUA_NOREF)
@@ -1272,7 +1312,11 @@ int restorefunction(lua_State* L)
     record->HookRef = LUA_NOREF;
     lua_unref(L, record->OriginalRef);
     lua_unref(L, record->TargetRef);
-    HookRecords.erase(HookRecords.find(target));
+    {
+        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        HookRecords.erase(HookRecords.find(target));
+        SyncHookedCClosureCountLocked();
+    }
 
     lua_pushboolean(L, true);
     return 1;
@@ -1313,7 +1357,10 @@ int newcclosure(lua_State* L)
 
     wrapper->env = closure->env;
 
-    Shared::ExecutorClosures.insert(wrapper);
+    {
+        std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
+        Shared::ExecutorClosures.insert(wrapper);
+    }
     Environment->function_array.push_back(wrapper);
     return 1;
 }
