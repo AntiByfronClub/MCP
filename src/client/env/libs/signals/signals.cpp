@@ -2071,22 +2071,34 @@ int replicatesignal(lua_State* luaState)
     const uintptr_t descriptor = *reinterpret_cast<uintptr_t*>(eventInstance);
     const uintptr_t signature =
         *reinterpret_cast<uintptr_t*>(descriptor + ClientOffsets::RemoteEvent::SignatureFromDescriptor);
+    uintptr_t signatureEnd = 0;
+    signal_safe_read(
+        reinterpret_cast<void*>(descriptor + ClientOffsets::RemoteEvent::SignatureFromDescriptor + 0x8),
+        &signatureEnd, sizeof(signatureEnd));
 
     std::vector<Roadblocks::RobloxType*> parameterTypes;
 
-    for (uintptr_t current = signature + ClientOffsets::RemoteEvent::SignatureTypesStart; current;
-         current += ClientOffsets::RemoteEvent::SignatureTypeStride)
+    if (signature && signatureEnd > signature)
     {
-        if (!IsPointerValid(reinterpret_cast<uintptr_t*>(current)))
-            break;
+        for (uintptr_t current = signature + ClientOffsets::RemoteEvent::SignatureTypesStart;
+             current < signatureEnd && parameterTypes.size() < 64;
+             current += ClientOffsets::RemoteEvent::SignatureTypeStride)
+        {
+            if (!IsPointerValid(reinterpret_cast<uintptr_t*>(current)))
+                break;
 
-        uintptr_t typePtr = *reinterpret_cast<uintptr_t*>(current);
+            uintptr_t typePtr = *reinterpret_cast<uintptr_t*>(current);
 
-        if (!typePtr || !IsPointerValid(reinterpret_cast<uintptr_t*>(typePtr)))
-            break;
+            if (!typePtr || !IsPointerValid(reinterpret_cast<uintptr_t*>(typePtr)))
+                break;
 
-        parameterTypes.push_back(reinterpret_cast<Roadblocks::RobloxType*>(typePtr));
+            parameterTypes.push_back(reinterpret_cast<Roadblocks::RobloxType*>(typePtr));
+        }
     }
+
+    const int providedArgs = lua_gettop(luaState) - 1;
+    if (providedArgs < static_cast<int>(parameterTypes.size()))
+        luaL_error(luaState, ("missing argument #%d to 'replicatesignal'"), providedArgs + 1);
 
     if (lua_gettop(luaState) > static_cast<int>(parameterTypes.size() + 1))
         lua_settop(luaState, static_cast<int>(parameterTypes.size() + 1));
@@ -2106,21 +2118,28 @@ int replicatesignal(lua_State* luaState)
             switch (engineType->typeIdentifier)
             {
             case 2:
+                if (!lua_isnumber(luaState, currentArg))
+                    luaL_typeerror(luaState, currentArg, ("number"));
                 value.type = engineType;
                 *reinterpret_cast<int32_t*>(const_cast<char*>(value.value.data)) =
                     static_cast<int32_t>(lua_tonumber(luaState, currentArg));
                 break;
             case 3:
+                if (!lua_isnumber(luaState, currentArg))
+                    luaL_typeerror(luaState, currentArg, ("number"));
                 value.type = engineType;
                 *reinterpret_cast<int64_t*>(const_cast<char*>(value.value.data)) =
                     llround(lua_tonumber(luaState, currentArg));
                 break;
             case 4:
+                if (!lua_isnumber(luaState, currentArg))
+                    luaL_typeerror(luaState, currentArg, ("number"));
                 value.type = engineType;
                 *reinterpret_cast<float*>(const_cast<char*>(value.value.data)) =
                     static_cast<float>(lua_tonumber(luaState, currentArg));
                 break;
             default:
+                luaL_argerror(luaState, currentArg, ("invalid argument type"));
                 break;
             }
         }
