@@ -753,9 +753,11 @@ int delfile(lua_State* L)
     return 0;
 }
 
-static bool HasDotOnlySegment(const char* raw, size_t len)
+static bool HasUnsafeDeleteSegment(const char* raw, size_t len)
 {
     size_t i = 0;
+    bool lastWasAllDots = false;
+    bool hasAnySegment = false;
     while (i < len)
     {
         while (i < len && (raw[i] == '/' || raw[i] == '\\'))
@@ -770,6 +772,7 @@ static bool HasDotOnlySegment(const char* raw, size_t len)
             --end;
         if (end > start)
         {
+            hasAnySegment = true;
             bool allDots = true;
             for (size_t j = start; j < end; ++j)
             {
@@ -779,11 +782,16 @@ static bool HasDotOnlySegment(const char* raw, size_t len)
                     break;
                 }
             }
-            if (allDots)
+            const size_t segLen = end - start;
+            // Reject any parent traversal ("..") or multi-dot ("...") segment anywhere.
+            if (allDots && segLen >= 2)
                 return true;
+            lastWasAllDots = allDots;
         }
     }
-    return false;
+    // Reject paths whose final segment is "." (e.g. "." or "folder/."),
+    // while allowing harmless leading "./folder" paths.
+    return !hasAnySegment || lastWasAllDots;
 }
 
 int delfolder(lua_State* L)
@@ -794,7 +802,7 @@ int delfolder(lua_State* L)
     {
         size_t rawLen = 0;
         const char* raw = lua_tolstring(L, 1, &rawLen);
-        if (raw && HasDotOnlySegment(raw, rawLen))
+        if (raw && HasUnsafeDeleteSegment(raw, rawLen))
             return Err(L, ("Cannot delete workspace folder"));
     }
     const char* err = nullptr;
