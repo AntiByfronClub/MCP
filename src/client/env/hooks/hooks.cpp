@@ -448,118 +448,74 @@ struct ScopedMaxCapabilities
     }
 };
 
-// Fills the table at setIdx with every asset string used by the hidden GUI.
-static void CollectHiddenAssetSet(lua_State* L, int hiddenRef, int setIdx)
+static bool IsSameOrDescendantLua(lua_State* W, int itemIdx, int targetIdx)
 {
-    lua_getref(L, hiddenRef);
-    if (!lua_isuserdata(L, -1))
-    {
-        lua_settop(L, setIdx);
-        return;
-    }
-    const int guiIdx = lua_gettop(L);
+    const int absItem = lua_absindex(W, itemIdx);
+    const int absTarget = lua_absindex(W, targetIdx);
+    if (lua_rawequal(W, absItem, absTarget))
+        return true;
+
     lua_pushcfunction(
-        L,
+        W,
         [](lua_State* L1) -> int
         {
-            lua_getfield(L1, 1, ("GetDescendants"));
+            lua_getfield(L1, 1, ("IsDescendantOf"));
+            lua_pushvalue(L1, 1);
+            lua_pushvalue(L1, 2);
+            lua_call(L1, 2, 1);
+            return 1;
+        },
+        ("isDesc"));
+    lua_pushvalue(W, absItem);
+    lua_pushvalue(W, absTarget);
+    const bool res = (lua_pcall(W, 2, 1, 0) == LUA_OK && lua_toboolean(W, -1) != 0);
+    lua_pop(W, 1);
+    return res;
+}
+
+static void ExpandInstanceExcludingHiddenLua(lua_State* W, int instIdx, int hiddenIdx, int outTblIdx, int& outPos)
+{
+    const int absInst = lua_absindex(W, instIdx);
+    const int absHidden = lua_absindex(W, hiddenIdx);
+    const int absOut = lua_absindex(W, outTblIdx);
+
+    lua_pushcfunction(
+        W,
+        [](lua_State* L1) -> int
+        {
+            lua_getfield(L1, 1, ("GetChildren"));
             lua_pushvalue(L1, 1);
             lua_call(L1, 1, 1);
             return 1;
         },
-        ("getDescendants"));
-    lua_pushvalue(L, guiIdx);
-    const int dStatus = lua_pcall(L, 1, 1, 0);
-    if (dStatus == LUA_OK && lua_istable(L, -1))
+        ("getChildren"));
+    lua_pushvalue(W, absInst);
+    if (lua_pcall(W, 1, 1, 0) != LUA_OK || !lua_istable(W, -1))
     {
-        const int descIdx = lua_gettop(L);
-        const int n = static_cast<int>(lua_objlen(L, descIdx));
-        static const char* const props[] = {"Image", "Texture", "TextureId", "TextureID",
-                                            "SoundId", "MeshId", "AnimationId", "Video"};
-        for (int i = 1; i <= n; ++i)
-        {
-            lua_rawgeti(L, descIdx, i);
-            const int itemIdx = lua_gettop(L);
-            for (const char* prop : props)
-            {
-                lua_pushcfunction(
-                    L,
-                    [](lua_State* L1) -> int
-                    {
-                        lua_getfield(L1, 1, lua_tostring(L1, 2));
-                        return 1;
-                    },
-                    ("propRead"));
-                lua_pushvalue(L, itemIdx);
-                lua_pushstring(L, prop);
-                if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isstring(L, -1) && lua_objlen(L, -1) > 0)
-                {
-                    lua_pushboolean(L, 1);
-                    lua_rawset(L, setIdx);
-                    lua_pushnil(L); // balanced by the pop below
-                }
-                lua_pop(L, 1);
-            }
-            lua_pop(L, 1);
-        }
-    }
-    lua_settop(L, setIdx);
-}
-
-static void RefreshHiddenAssetSet(lua_State* L, int setIdx)
-{
-    const int hiddenRef = Shared::HiddenGuiRef.load(std::memory_order_acquire);
-    if (hiddenRef == LUA_NOREF)
+        lua_pop(W, 1);
         return;
-    const int absSet = lua_absindex(L, setIdx);
-    lua_State* E = Shared::ExploitThread;
-    if (!E || E->global != L->global)
-        E = L;
-    lua_State* W = lua_newthread(E);
-    ScopedMaxCapabilities capGuard(W);
-    lua_newtable(W);
-    CollectHiddenAssetSet(W, hiddenRef, lua_gettop(W));
-    lua_xmove(W, L, 1);
-    lua_replace(L, absSet);
-    lua_pop(E, 1);
-}
+    }
 
-static int PreloadCallbackFilter(lua_State* L)
-{
-    if (lua_gettop(L) >= 1 && lua_isstring(L, 1))
+    const int childrenIdx = lua_gettop(W);
+    const int n = static_cast<int>(lua_objlen(W, childrenIdx));
+    for (int i = 1; i <= n; ++i)
     {
-        // Never suppress asset strings that the caller explicitly passed.
-        lua_pushvalue(L, 1);
-        lua_rawget(L, lua_upvalueindex(3));
-        const bool isExplicit = lua_toboolean(L, -1) != 0;
-        lua_pop(L, 1);
-
-        if (!isExplicit)
+        lua_rawgeti(W, childrenIdx, i);
+        if (IsSameOrDescendantLua(W, -1, absHidden))
         {
-            lua_pushvalue(L, 1);
-            lua_rawget(L, lua_upvalueindex(2));
-            bool skip = lua_toboolean(L, -1) != 0;
-            lua_pop(L, 1);
-
-            if (!skip)
-            {
-                lua_newtable(L);
-                const int freshIdx = lua_gettop(L);
-                RefreshHiddenAssetSet(L, freshIdx);
-                lua_pushvalue(L, 1);
-                lua_rawget(L, freshIdx);
-                skip = lua_toboolean(L, -1) != 0;
-                lua_pop(L, 2);
-            }
-
-            if (skip)
-                return 0;
+            lua_pop(W, 1);
+        }
+        else if (IsSameOrDescendantLua(W, absHidden, -1))
+        {
+            ExpandInstanceExcludingHiddenLua(W, -1, absHidden, absOut, outPos);
+            lua_pop(W, 1);
+        }
+        else
+        {
+            lua_rawseti(W, absOut, ++outPos);
         }
     }
-    lua_pushvalue(L, lua_upvalueindex(1));
-    lua_insert(L, 1);
-    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
-    return lua_gettop(L);
+    lua_pop(W, 1);
 }
 
 static void FilterPreloadAsyncList(lua_State* L, int listIdx)
@@ -568,44 +524,92 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
     if (!lua_istable(L, absList))
         return;
 
-    // Leave the instance list untouched (Roblox's own CoreGui must still be
-    // preloaded). Instead drop the hidden GUI's assets from the callback.
-    if (lua_gettop(L) < 3 || !lua_isfunction(L, 3))
-        return;
     const int hiddenRef = Shared::HiddenGuiRef.load(std::memory_order_acquire);
     if (hiddenRef == LUA_NOREF)
+        return;
+
+    const int n = static_cast<int>(lua_objlen(L, absList));
+    bool hasUserdata = false;
+    for (int i = 1; i <= n; ++i)
+    {
+        lua_rawgeti(L, absList, i);
+        if (lua_isuserdata(L, -1))
+            hasUserdata = true;
+        lua_pop(L, 1);
+        if (hasUserdata)
+            break;
+    }
+    if (!hasUserdata)
         return;
 
     TString* savedNamecall = L->namecall;
     const int savedSlot = L->cachedslot;
     const int top = lua_gettop(L);
 
-    lua_newtable(L);
-    const int setIdx = lua_gettop(L);
-    RefreshHiddenAssetSet(L, setIdx);
-
-    lua_newtable(L);
-    const int explicitIdx = lua_gettop(L);
-    const int listLen = static_cast<int>(lua_objlen(L, absList));
-    for (int i = 1; i <= listLen; ++i)
+    lua_State* E = Shared::ExploitThread;
+    if (!E || E->global != L->global)
+        E = L;
+    lua_State* W = lua_newthread(E);
     {
-        lua_rawgeti(L, absList, i);
-        if (lua_isstring(L, -1))
+        ScopedMaxCapabilities capGuard(W);
+        lua_getref(W, hiddenRef);
+        if (lua_isuserdata(W, -1))
         {
-            lua_pushboolean(L, 1);
-            lua_rawset(L, explicitIdx);
-        }
-        else
-        {
-            lua_pop(L, 1);
-        }
-    }
+            const int hiddenIdx = lua_gettop(W);
+            lua_pushvalue(L, absList);
+            lua_xmove(L, W, 1);
+            const int wListIdx = lua_gettop(W);
 
-    lua_pushvalue(L, 3);
-    lua_pushvalue(L, setIdx);
-    lua_pushvalue(L, explicitIdx);
-    lua_pushcclosure(L, PreloadCallbackFilter, ("PreloadCallbackFilter"), 3);
-    lua_replace(L, 3);
+            bool needsRewrite = false;
+            for (int i = 1; i <= n; ++i)
+            {
+                lua_rawgeti(W, wListIdx, i);
+                if (lua_isuserdata(W, -1) &&
+                    (IsSameOrDescendantLua(W, -1, hiddenIdx) || IsSameOrDescendantLua(W, hiddenIdx, -1)))
+                {
+                    needsRewrite = true;
+                }
+                lua_pop(W, 1);
+                if (needsRewrite)
+                    break;
+            }
+
+            if (needsRewrite)
+            {
+                lua_createtable(W, n, 0);
+                const int outIdx = lua_gettop(W);
+                int outPos = 0;
+                for (int i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(W, wListIdx, i);
+                    if (lua_isuserdata(W, -1))
+                    {
+                        if (IsSameOrDescendantLua(W, -1, hiddenIdx))
+                        {
+                            lua_pop(W, 1);
+                        }
+                        else if (IsSameOrDescendantLua(W, hiddenIdx, -1))
+                        {
+                            ExpandInstanceExcludingHiddenLua(W, -1, hiddenIdx, outIdx, outPos);
+                            lua_pop(W, 1);
+                        }
+                        else
+                        {
+                            lua_rawseti(W, outIdx, ++outPos);
+                        }
+                    }
+                    else
+                    {
+                        lua_rawseti(W, outIdx, ++outPos);
+                    }
+                }
+                lua_xmove(W, L, 1);
+                lua_replace(L, absList);
+            }
+        }
+        lua_settop(W, 0);
+    }
+    lua_pop(E, 1); // worker thread
     lua_settop(L, top);
     L->namecall = savedNamecall;
     L->cachedslot = savedSlot;
