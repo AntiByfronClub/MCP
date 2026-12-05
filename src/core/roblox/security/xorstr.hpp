@@ -1,9 +1,4 @@
-﻿#pragma once
-
-// Compile-time XOR string obfuscation (minimal implementation)
-// ("hello") returns a const char* with runtime-decrypted string
-
-#include <Oxorany/Oxorany.h>
+#pragma once
 
 #include <array>
 #include <cstddef>
@@ -11,31 +6,39 @@
 
 namespace xorstr_detail
 {
-constexpr uint64_t key = 0x5A5A5A5A5A5A5A5Aull;
-
-template <size_t N> struct encrypted_string
+consteval uint64_t MakeKey(uint64_t Seed)
 {
-    mutable char data[N];
-    mutable bool decrypted = false;
+    Seed ^= Seed << 13;
+    Seed ^= Seed >> 7;
+    Seed ^= Seed << 17;
+    Seed *= 0x9E3779B97F4A7C15ULL;
+    return Seed ? Seed : 0xDEADBEEFCAFEBABEULL;
+}
 
-    constexpr encrypted_string(const char (&str)[N]) : data{}, decrypted(false)
+template <uint64_t Key, size_t N>
+struct XorString
+{
+    mutable char Data[N];
+    mutable bool Decrypted = false;
+
+    consteval XorString(const char (&Str)[N]) : Data{}, Decrypted(false)
     {
-        for (size_t i = 0; i < N; ++i)
-            data[i] = str[i] ^ static_cast<char>((key >> ((i % 8) * 8)) & 0xFF);
+        for (size_t I = 0; I < N; ++I)
+            Data[I] = Str[I] ^ static_cast<char>((Key >> ((I % 8) * 8)) & 0xFF);
     }
 
-    const char* decrypt() const
+    const char* Decrypt() const
     {
-        if (!decrypted)
+        if (!Decrypted)
         {
-            for (size_t i = 0; i < N; ++i)
-                data[i] ^= static_cast<char>((key >> ((i % 8) * 8)) & 0xFF);
-            decrypted = true;
+            for (size_t I = 0; I < N; ++I)
+                Data[I] ^= static_cast<char>((Key >> ((I % 8) * 8)) & 0xFF);
+            Decrypted = true;
         }
-        return data;
+        return Data;
     }
 };
-} // namespace xorstr_detail
+}
 
-#define(str)(xorstr_detail::encrypted_string<sizeof(str)>(str).decrypt())
-#define(str)(str)
+#define xorstr_(Str) (xorstr_detail::XorString<xorstr_detail::MakeKey((__COUNTER__ + 1ULL) * 2654435761ULL ^ (__LINE__ * 0x9E3779B97F4A7C15ULL)), sizeof(Str)>(Str).Decrypt())
+#define xorstr(Str)  xorstr_(Str)
