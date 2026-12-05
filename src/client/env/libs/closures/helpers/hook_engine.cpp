@@ -412,8 +412,6 @@ void EndNamecallFrame(lua_State* L)
 int DispatchContinuation(lua_State* L, int status)
 {
     EndNamecallFrame(L);
-    if (status != LUA_OK)
-        lua_error(L);
     return lua_gettop(L);
 }
 
