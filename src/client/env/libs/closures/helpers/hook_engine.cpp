@@ -808,6 +808,9 @@ int clonefunction(lua_State* L)
 // metamethod it pulled out of the middle of the stack) can drive the
 // exact same hook logic. nothing is skipped or dropped.
 
+void ensure_debug_traceback_hook(lua_State* L);
+inline void ensure_error_hook(lua_State* L);
+
 int hookfunction(lua_State* L, int targetIndex, int hookIndex)
 {
     Closure* target = to_closure(L, targetIndex);
@@ -821,9 +824,12 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     if (target->isC)
         lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
 
-    // Lazily install debug.info wrapper so hooked closures preserve their original
-    // debug info without adding a C frame overhead before any hook is installed.
+    // Lazily install debug.info / debug.traceback / error wrappers on BOTH
+    // executor and main game thread so game scripts cannot see hook frames or
+    // the hook's debug.info.
     ensure_debug_info_hook(L);
+    ensure_debug_traceback_hook(L);
+    ensure_error_hook(L);
 
     HookRecord& record = HookRecords[target];
     if (record.TargetRef == LUA_NOREF)
@@ -1042,6 +1048,15 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     }
 
     Shared::ExecutorClosures.insert(target);
+    HideClosure(L, hook);
+    auto wrappedHookForHide = NewCClosureRefs.find(hook);
+    if (wrappedHookForHide != NewCClosureRefs.end() && wrappedHookForHide->second.FunctionRef != LUA_NOREF)
+    {
+        lua_getref(L, wrappedHookForHide->second.FunctionRef);
+        if (lua_isfunction(L, -1))
+            HideClosure(L, clvalue(index2addr(L, -1)));
+        lua_pop(L, 1);
+    }
     lua_getref(L, previousRef != LUA_NOREF ? previousRef : record.OriginalRef);
     lua_getref(L, record.Layers.back().HandleRef);
     return 2;
@@ -1875,6 +1890,34 @@ void ensure_debug_info_hook(lua_State* L)
     lua_pushcclosurek(L, debug_info_wrapper, ("info"), 0, DispatchContinuation);
     lua_setfield(L, dbgIdx, "info");
     lua_setreadonly(L, dbgIdx, dbgReadonly);
+
+    // Also patch Roblox's mainthread debug.info in-place so game scripts
+    // (including ones that cached `local info = debug.info` before hooking)
+    // resolve through debug_info_wrapper.
+    if (L->global && L->global->mainthread && L->global->mainthread != L)
+    {
+        lua_State* ML = L->global->mainthread;
+        const int mTop = lua_gettop(ML);
+        lua_getglobal(ML, "debug");
+        if (lua_istable(ML, -1))
+        {
+            lua_getfield(ML, -1, "info");
+            if (lua_isfunction(ML, -1))
+            {
+                Closure* mainInfo = clvalue(index2addr(ML, -1));
+                if (mainInfo && mainInfo->isC && mainInfo->c.f != debug_info_wrapper)
+                {
+                    Closure* cloned = clone_closure(L, mainInfo);
+                    push_closure(L, cloned);
+                    lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
+                    mainInfo->c.f = debug_info_wrapper;
+                    mainInfo->c.cont = DispatchContinuation;
+                }
+            }
+        }
+        lua_settop(ML, mTop);
+    }
+
     lua_settop(L, top);
 }
 
@@ -1925,6 +1968,32 @@ void ensure_debug_traceback_hook(lua_State* L)
     lua_pushcclosurek(L, debug_traceback_wrapper, ("traceback"), 0, DispatchContinuation);
     lua_setfield(L, dbgIdx, "traceback");
     lua_setreadonly(L, dbgIdx, dbgReadonly);
+
+    // Also patch Roblox's mainthread debug.traceback in-place for game scripts.
+    if (L->global && L->global->mainthread && L->global->mainthread != L)
+    {
+        lua_State* ML = L->global->mainthread;
+        const int mTop = lua_gettop(ML);
+        lua_getglobal(ML, "debug");
+        if (lua_istable(ML, -1))
+        {
+            lua_getfield(ML, -1, "traceback");
+            if (lua_isfunction(ML, -1))
+            {
+                Closure* mainTb = clvalue(index2addr(ML, -1));
+                if (mainTb && mainTb->isC && mainTb->c.f != debug_traceback_wrapper)
+                {
+                    Closure* cloned = clone_closure(L, mainTb);
+                    push_closure(L, cloned);
+                    lua_rawsetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
+                    mainTb->c.f = debug_traceback_wrapper;
+                    mainTb->c.cont = DispatchContinuation;
+                }
+            }
+        }
+        lua_settop(ML, mTop);
+    }
+
     lua_settop(L, top);
 }
 
