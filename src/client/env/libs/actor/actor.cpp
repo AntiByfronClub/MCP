@@ -631,32 +631,64 @@ static void PushCommArgs(lua_State* targetL, const std::vector<CommArg>& args)
     }
 }
 
-static void FireSignalOnState(lua_State* targetL, int signalRef, const std::vector<CommArg>& args)
+static void FireSignalViaTaskDefer(lua_State* vmMain, int signalRef, const std::vector<CommArg>& args)
 {
-    if (!targetL || signalRef == LUA_NOREF || !CheckMemory(reinterpret_cast<uintptr_t>(targetL)) ||
-        targetL->tt != LUA_TTHREAD)
+    if (!vmMain || signalRef == LUA_NOREF || !CheckMemory(reinterpret_cast<uintptr_t>(vmMain)) ||
+        vmMain->tt != LUA_TTHREAD)
         return;
 
-    const int top = lua_gettop(targetL);
-    lua_getref(targetL, signalRef);
-    if (!lua_istable(targetL, -1))
+    const int mainTop = lua_gettop(vmMain);
+    lua_State* fireThread = lua_newthread(vmMain);
+    if (!fireThread)
     {
-        lua_settop(targetL, top);
+        lua_settop(vmMain, mainTop);
         return;
     }
 
-    lua_getfield(targetL, -1, "Fire");
-    if (!lua_isfunction(targetL, -1))
+    lua_getglobal(fireThread, "task");
+    if (!lua_istable(fireThread, -1))
     {
-        lua_settop(targetL, top);
+        lua_settop(vmMain, mainTop);
+        return;
+    }
+    lua_getfield(fireThread, -1, "defer");
+    lua_remove(fireThread, -2); // pop task table
+    if (!lua_isfunction(fireThread, -1))
+    {
+        lua_settop(vmMain, mainTop);
         return;
     }
 
-    // Stack: [..., Signal, Fire] -> [..., Fire, Signal]
-    lua_insert(targetL, -2);
-    PushCommArgs(targetL, args);
-    lua_pcall(targetL, static_cast<int>(args.size()) + 1, 0, 0);
-    lua_settop(targetL, top);
+    lua_getref(fireThread, signalRef);
+    if (!lua_istable(fireThread, -1))
+    {
+        lua_settop(vmMain, mainTop);
+        return;
+    }
+
+    lua_getfield(fireThread, -1, "Fire");
+    if (!lua_isfunction(fireThread, -1))
+    {
+        lua_settop(vmMain, mainTop);
+        return;
+    }
+
+    // Stack on fireThread: [task.defer, Signal, Fire] -> [task.defer, Fire, Signal]
+    lua_insert(fireThread, -2);
+    PushCommArgs(fireThread, args);
+    lua_pcall(fireThread, static_cast<int>(args.size()) + 2, 0, 0);
+    lua_settop(vmMain, mainTop);
+}
+
+static void FireSignalSafe(lua_State* vmMain, int signalRef, const std::vector<CommArg>& args)
+{
+    __try
+    {
+        FireSignalViaTaskDefer(vmMain, signalRef, args);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
 }
 
 static void DispatchFire(int commId, lua_State* callingL, int argStart, int nargs)
@@ -727,17 +759,18 @@ static void DispatchFire(int commId, lua_State* callingL, int argStart, int narg
         args->push_back(std::move(arg));
     }
 
-    // Dispatch to main thread signal (via YieldQueue so it runs on the main game thread)
+    // Dispatch to main thread and any Actor subscribers via YieldQueue
     {
         std::lock_guard<std::mutex> qlock(Shared::YieldQueueMutex);
         Shared::YieldQueue.emplace(
             [mainL, mainSignalRef, subs, args]()
             {
-                FireSignalOnState(mainL, mainSignalRef, *args);
+                lua_State* mainRoot = (mainL && mainL->global) ? mainL->global->mainthread : mainL;
+                FireSignalSafe(mainRoot, mainSignalRef, *args);
                 for (const auto& sub : subs)
                 {
                     if (!sub.isMain && sub.L && sub.signalRef != LUA_NOREF)
-                        FireSignalOnState(sub.L, sub.signalRef, *args);
+                        FireSignalSafe(sub.L, sub.signalRef, *args);
                 }
             });
     }
@@ -897,7 +930,8 @@ int get_comm_channel(lua_State* L)
     const int proxyRef = lua_ref(L, -1);
     lua_pop(L, 1);
 
-    it->second.subscribers.push_back({L, actorSignalRef, proxyRef, false});
+    lua_State* actorMain = (L && L->global && L->global->mainthread) ? L->global->mainthread : L;
+    it->second.subscribers.push_back({actorMain, actorSignalRef, proxyRef, false});
     return 1;
 }
 
