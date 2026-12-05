@@ -908,6 +908,18 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
 
             for (auto& owned : record.Layers)
             {
+                if (owned.Hook)
+                {
+                    UnhideClosure(L, owned.Hook);
+                    auto wrappedOwned = NewCClosureRefs.find(owned.Hook);
+                    if (wrappedOwned != NewCClosureRefs.end() && wrappedOwned->second.FunctionRef != LUA_NOREF)
+                    {
+                        lua_getref(L, wrappedOwned->second.FunctionRef);
+                        if (lua_isfunction(L, -1))
+                            UnhideClosure(L, clvalue(index2addr(L, -1)));
+                        lua_pop(L, 1);
+                    }
+                }
                 if (owned.HandleRef != LUA_NOREF)
                     lua_unref(L, owned.HandleRef);
                 if (owned.BodyRef != LUA_NOREF)

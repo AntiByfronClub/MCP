@@ -644,6 +644,7 @@ static void FireSignalViaTaskDefer(lua_State* vmMain, int signalRef, const std::
         lua_settop(vmMain, mainTop);
         return;
     }
+    task_scheduler::SetThreadCapabilities(fireThread, 8, MaxCapabilities);
 
     lua_getglobal(fireThread, "task");
     if (!lua_istable(fireThread, -1))
