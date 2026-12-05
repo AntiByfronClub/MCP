@@ -345,11 +345,11 @@ bool DecodeBytecode(const std::string& source, std::string& out)
 
 bool LooksLikeBytecode(const std::string& bytecode)
 {
-    if (bytecode.empty())
+    if (bytecode.size() < 4)
         return false;
 
     const std::uint8_t version = static_cast<std::uint8_t>(bytecode.front());
-    return version != 0 && version <= BytecodeVersionCeiling;
+    return version >= 3 && version <= BytecodeVersionCeiling;
 }
 
 bool ReadContainer(std::uintptr_t address, std::string& out, std::string* outEncoded = nullptr)
@@ -403,17 +403,16 @@ static bool FetchBytecodeWithRaw(std::uintptr_t script, bool moduleScript, std::
     const std::uintptr_t primary =
         moduleScript ? Offsets::Scripts::ModuleScriptByteCode : Offsets::Scripts::LocalScriptByteCode;
 
+    if (primary != 0)
+        return ReadBytecodeAt(script + primary, out, outEncoded);
+
     std::uintptr_t& learned = LearnedOffset(moduleScript);
-
-    if (primary != 0 && ReadBytecodeAt(script + primary, out, outEncoded))
-        return true;
-
-    if (learned != 0 && learned != primary && ReadBytecodeAt(script + learned, out, outEncoded))
+    if (learned != 0 && ReadBytecodeAt(script + learned, out, outEncoded))
         return true;
 
     for (std::uintptr_t offset = ScanBegin; offset <= ScanEnd; offset += sizeof(std::uintptr_t))
     {
-        if (offset == primary || offset == learned)
+        if (offset == learned)
             continue;
 
         if (ReadBytecodeAt(script + offset, out, outEncoded))
@@ -489,6 +488,25 @@ int getscriptbytecode(lua_State* L)
 
     if (!IsScriptClass(className))
         luaL_typeerrorL(L, 1, ("LocalScript, ModuleScript or Script"));
+
+    if (className == ("Script"))
+    {
+        bool isClientRunContext = false;
+        lua_getfield(L, 1, ("RunContext"));
+        if (lua_isuserdata(L, -1) || lua_istable(L, -1))
+        {
+            lua_getfield(L, -1, ("Name"));
+            if (lua_isstring(L, -1) && std::strcmp(lua_tostring(L, -1), ("Client")) == 0)
+                isClientRunContext = true;
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        if (!isClientRunContext)
+        {
+            lua_pushnil(L);
+            return 1;
+        }
+    }
 
     std::string bytecode;
     bool decoded = false;

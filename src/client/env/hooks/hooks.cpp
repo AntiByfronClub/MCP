@@ -393,6 +393,8 @@ int index_hook(lua_State* L)
     }
 
     const char* keyCStr = scratch.empty() ? key.data() : scratch.c_str();
+    if (Reflection::try_push_overridden_property(L, 1, keyCStr))
+        return 1;
     Reflection::ScopedScriptable scopedScriptable(L, 1, keyCStr);
     return original_index(L);
 }

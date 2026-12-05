@@ -1600,8 +1600,16 @@ static int debug_info_wrapper(lua_State* L)
 
             if (mapped < 0)
             {
-                // Negative levels must reach orig_dbg_info so it raises the native argument error.
-                if (requested >= 0)
+                if (requested == 2 && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef) &&
+                    fakeFrameFuncRef != LUA_NOREF)
+                {
+                    hasFakeFrame = true;
+                    if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
+                        fakeFrameWhat = lua_tostring(L, levelIdx + 1);
+                    lua_getref(L, fakeFrameFuncRef);
+                    lua_replace(L, levelIdx);
+                }
+                else if (requested >= 0)
                     return 0;
             }
             else

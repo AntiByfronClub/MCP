@@ -978,7 +978,7 @@ static int PublishCustomAsset(lua_State* L, const wchar_t* path)
     char exePath[MAX_PATH];
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     auto base = std::filesystem::path(exePath).parent_path();
-    auto assetDir = base / ("ExtraContent") / randomFolder;
+    auto assetDir = base / ("content") / randomFolder;
 
     if (!std::filesystem::exists(assetDir))
         std::filesystem::create_directories(assetDir);

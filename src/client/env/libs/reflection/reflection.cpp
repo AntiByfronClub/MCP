@@ -583,6 +583,43 @@ ScopedScriptable::~ScopedScriptable() noexcept
         seh_write_u32(Descriptor + Offsets::Instance::PropertyDescriptorBitFlags, OriginalFlags);
 }
 
+bool try_push_overridden_property(lua_State* L, int udIndex, const char* propName)
+{
+    if (scriptable_overrides.empty() || !L || !lua_isuserdata(L, udIndex) || !propName || !propName[0])
+        return false;
+
+    uintptr_t inst = 0;
+    uintptr_t prop = 0;
+    if (udIndex == 1 && lua_isstring(L, 2))
+    {
+        if (!resolve_property(L, inst, prop) || !inst || !prop)
+            return false;
+    }
+    else
+    {
+        inst = seh_read_ptr(reinterpret_cast<uintptr_t>(lua_touserdata(L, udIndex)));
+        if (!inst)
+            return false;
+        prop = get_instance_prop_by_name(L, inst, propName);
+        if (!prop)
+            return false;
+    }
+
+    auto instIt = scriptable_overrides.find(inst);
+    if (instIt == scriptable_overrides.end())
+        return false;
+
+    auto propIt = instIt->second.find(prop);
+    if (propIt == instIt->second.end() || !propIt->second)
+        return false;
+
+    const int propType = get_property_type(prop);
+    if (propType == 30 || propType == 63)
+        return push_property_value_direct(L, inst, prop);
+
+    return false;
+}
+
 int get_property_type(uintptr_t prop)
 {
     uintptr_t ttype = seh_read_ptr(prop + ClientOffsets::Property::TypeInfo);
@@ -812,6 +849,14 @@ bool push_property_value_direct_impl(lua_State* L, void* getset, void* inst, uin
         {
             using Fn = double(__fastcall*)(void*, void*);
             lua_pushnumber(L, reinterpret_cast<Fn>(getter_addr)(getset, inst));
+            return true;
+        }
+        case 29:
+        {
+            using Fn = void(__fastcall*)(void*, void*, void*);
+            uint64_t tmp[4] = {};
+            reinterpret_cast<Fn>(getter_addr)(getset, tmp, inst);
+            lua_pushinteger(L, static_cast<int>(static_cast<uint32_t>(tmp[0])));
             return true;
         }
         }
