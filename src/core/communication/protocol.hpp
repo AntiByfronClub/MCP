@@ -50,9 +50,6 @@ enum class OpCode : uint8_t
 
 namespace ResponseStatus
 {
-#pragma push_macro("ERROR")
-#undef ERROR
-    constexpr uint8_t OK    = 0x00;
-    constexpr uint8_t ERROR = 0x01;
-#pragma pop_macro("ERROR")
+    constexpr uint8_t OK      = 0x00;
+    constexpr uint8_t FAILURE = 0x01;
 }
