@@ -1,6 +1,7 @@
 #include "client/env/libs/reflection/reflection.hpp"
 
 #include "client/env/env.hpp"
+#include "client/env/hooks/hooks.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
@@ -997,6 +998,10 @@ int setscriptable(lua_State* L)
     bool state = lua_toboolean(L, 3) != 0;
     scriptable_overrides[inst][prop] = state;
 
+    const char* tn = luaL_typename(L, 1);
+    if (tn && std::strcmp(tn, ("Instance")) != 0)
+        EnsureExtraIndexHook(L, 1);
+
     lua_pushboolean(L, wasScriptable);
     return 1;
 }
@@ -1005,7 +1010,10 @@ static const char* validate_instance_and_property_args(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TUSERDATA);
     const char* tn = luaL_typename(L, 1);
-    if (!tn || std::strcmp(tn, ("Instance")) != 0 || lua_objlen(L, 1) < sizeof(uintptr_t) * 2)
+    const bool validObject =
+        tn && (std::strcmp(tn, ("Instance")) == 0 || std::strcmp(tn, ("EditableImage")) == 0 ||
+               std::strcmp(tn, ("EditableMesh")) == 0);
+    if (!validObject || lua_objlen(L, 1) < sizeof(uintptr_t))
         luaL_argerror(L, 1, ("Expected an Instance"));
 
     if (lua_type(L, 2) != LUA_TSTRING)

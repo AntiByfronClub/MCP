@@ -8,3 +8,4 @@ extern lua_CFunction original_namecall;
 
 void initialize_hooks(lua_State* L);
 bool IsInstanceNamecallFunction(lua_CFunction function);
+void EnsureExtraIndexHook(lua_State* L, int udIndex);

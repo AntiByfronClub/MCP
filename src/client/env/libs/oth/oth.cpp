@@ -4,6 +4,7 @@
 #include "client/env/libs/closures/closures.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/globals.hpp"
+#include "core/roblox/offsets/update.hpp"
 #include "utils/utils.hpp"
 
 #include <lapi.h>
@@ -32,18 +33,100 @@ struct FakeFrameInfo
     int line = 0;
     int funcRef = LUA_NOREF;
 };
-std::unordered_map<lua_State*, FakeFrameInfo> g_activeFakeFrames;
+std::unordered_map<lua_State*, std::vector<FakeFrameInfo>> g_activeFakeFrames;
 
-bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine, int* outFuncRef)
+struct TrampolineCallState
 {
+    lua_State* execThread = nullptr;
+    lua_State* identityThread = nullptr;
+    Closure* callback = nullptr;
+    LuaTable* savedCallbackEnv = nullptr;
+    bool restoreCallbackEnv = false;
+    int scriptEnvRef = LUA_NOREF;
+    bool changedIdentity = false;
+    int oldIdentity = 0;
+    uint64_t oldIdentityCaps = 0;
+    bool changedTls = false;
+    uint64_t oldTlsIdentity = 0;
+    uint64_t oldTlsCaps = 0;
+    bool requestedGameThread = false;
+    bool hasFakeFrames = false;
+};
+std::unordered_map<lua_State*, TrampolineCallState> g_trampolineCallStates;
+
+bool TryGetFakeFrame(lua_State* L, int level, std::string& outName, int& outLine, int* outFuncRef)
+{
+    if (level < 2)
+        return false;
     auto it = g_activeFakeFrames.find(L);
     if (it == g_activeFakeFrames.end())
         return false;
-    outName = it->second.name;
-    outLine = it->second.line;
+    const size_t idx = static_cast<size_t>(level - 2);
+    if (idx >= it->second.size())
+        return false;
+    outName = it->second[idx].name;
+    outLine = it->second[idx].line;
     if (outFuncRef)
-        *outFuncRef = it->second.funcRef;
+        *outFuncRef = it->second[idx].funcRef;
     return true;
+}
+
+static void CleanupTrampolineCallState(lua_State* L, TrampolineCallState& st)
+{
+    if (st.hasFakeFrames)
+    {
+        auto it = g_activeFakeFrames.find(st.execThread);
+        if (it != g_activeFakeFrames.end())
+        {
+            for (const auto& f : it->second)
+            {
+                if (f.funcRef != LUA_NOREF)
+                    lua_unref(L, f.funcRef);
+            }
+            g_activeFakeFrames.erase(it);
+        }
+    }
+    if (st.requestedGameThread)
+        g_trampolineGameThread.fetch_sub(1, std::memory_order_acq_rel);
+    g_inTrampoline.store(false, std::memory_order_release);
+    if (st.scriptEnvRef != LUA_NOREF)
+        lua_unref(L, st.scriptEnvRef);
+    if (st.callback && st.restoreCallbackEnv)
+    {
+        st.callback->env = st.savedCallbackEnv;
+        if (st.savedCallbackEnv)
+            luaC_objbarrier(L, st.callback, st.savedCallbackEnv);
+    }
+    if (st.changedIdentity && st.identityThread && st.identityThread->userdata)
+    {
+        st.identityThread->userdata->Identity = st.oldIdentity;
+        st.identityThread->userdata->Capabilities = st.oldIdentityCaps;
+    }
+    if (st.changedTls)
+    {
+        const uintptr_t identityPtr =
+            Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
+        if (identityPtr)
+        {
+            *reinterpret_cast<uint64_t*>(identityPtr) = st.oldTlsIdentity;
+            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = st.oldTlsCaps;
+        }
+    }
+}
+
+static int tc_cont(lua_State* L, int status)
+{
+    auto stIt = g_trampolineCallStates.find(L);
+    if (stIt != g_trampolineCallStates.end())
+    {
+        TrampolineCallState st = stIt->second;
+        g_trampolineCallStates.erase(stIt);
+        CleanupTrampolineCallState(L, st);
+    }
+
+    lua_pushboolean(L, status == LUA_OK);
+    lua_insert(L, 1);
+    return lua_gettop(L);
 }
 
 template <typename T> __forceinline static bool IsPtrValid(T value)
@@ -829,183 +912,191 @@ int tc(lua_State* L)
     luaL_checktype(L, 1, LUA_TFUNCTION);
     const int top = lua_gettop(L);
 
-    // 1=fn, 2=fakeStack, 3=options, 4..=args
-    int fakeLine = 0;
-    int fakeFuncRef = LUA_NOREF;
-    std::string fakeName;
+    std::vector<FakeFrameInfo> fakeFrames;
     if (top >= 2 && lua_istable(L, 2))
     {
-        lua_rawgeti(L, 2, 1);
-
-        // numeric array key, not string "1"
-        if (lua_istable(L, -1))
+        const int nFrames = static_cast<int>(lua_objlen(L, 2));
+        for (int idx = 1; idx <= nFrames; ++idx)
         {
-            lua_getfield(L, -1, "currentline");
-            if (lua_isnumber(L, -1))
-                fakeLine = (int)lua_tointeger(L, -1);
-            lua_pop(L, 1);
-            lua_getfield(L, -1, "name");
-            if (lua_isstring(L, -1))
-                fakeName = lua_tostring(L, -1);
-            lua_pop(L, 1);
-            lua_getfield(L, -1, "func");
-            if (lua_isfunction(L, -1))
+            lua_rawgeti(L, 2, idx);
+            if (lua_istable(L, -1))
             {
-                lua_pushvalue(L, -1);
-                fakeFuncRef = lua_ref(L, -1);
+                FakeFrameInfo info;
+                lua_getfield(L, -1, "currentline");
+                if (lua_isnumber(L, -1))
+                    info.line = static_cast<int>(lua_tointeger(L, -1));
+                lua_pop(L, 1);
+                if (info.line < 2)
+                    info.line = 2;
+
+                lua_getfield(L, -1, "name");
+                if (lua_isstring(L, -1))
+                    info.name = lua_tostring(L, -1);
+                lua_pop(L, 1);
+
+                lua_getfield(L, -1, "func");
+                if (lua_isfunction(L, -1))
+                {
+                    lua_pushvalue(L, -1);
+                    info.funcRef = lua_ref(L, -1);
+                }
+                lua_pop(L, 1);
+
+                if (info.name.empty() && info.funcRef != LUA_NOREF)
+                {
+                    lua_Debug frameInfo;
+                    lua_getref(L, info.funcRef);
+                    if (lua_getinfo(L, -1, "n", &frameInfo) != 0 && frameInfo.name != nullptr)
+                        info.name = frameInfo.name;
+                    lua_pop(L, 1);
+                }
+                if (info.name.empty())
+                    info.name = "FakeCaller";
+
+                fakeFrames.push_back(std::move(info));
             }
             lua_pop(L, 1);
-
-            // func
         }
-        lua_pop(L, 1);
-
-        // fakeStack[1]
     }
-    int oldIdentity = -1;
-    uint64_t oldIdentityCaps = 0;
-    bool changedIdentity = false;
+
+    TrampolineCallState st{};
     lua_State* targetThread = nullptr;
-    lua_State* identityThread = L;
-    bool requestedGameThread = false;
+    st.identityThread = L;
     bool hasCustomEnv = false;
+    int scriptOptRef = LUA_NOREF;
+    bool hasIdentityOpt = false;
+    int requestedIdentity = 0;
+
     if (top >= 3 && lua_istable(L, 3))
     {
         lua_rawgetfield(L, 3, "thread");
         if (lua_isthread(L, -1))
         {
-            requestedGameThread = true;
+            st.requestedGameThread = true;
             lua_State* candidate = lua_tothread(L, -1);
-
-            // Only a thread in the same VM, and never the caller itself.
             if (candidate && candidate != L && candidate->global == L->global)
                 targetThread = candidate;
         }
         lua_pop(L, 1);
+
         lua_rawgetfield(L, 3, "env");
         if (lua_istable(L, -1))
             hasCustomEnv = true;
         lua_pop(L, 1);
+
+        lua_rawgetfield(L, 3, "script");
+        if (lua_isuserdata(L, -1))
+        {
+            lua_pushvalue(L, -1);
+            scriptOptRef = lua_ref(L, -1);
+        }
+        lua_pop(L, 1);
+
         lua_rawgetfield(L, 3, "identity");
         if (lua_isnumber(L, -1))
         {
-
-            // Identity belongs to the thread the callback actually runs on.
-            identityThread = targetThread ? targetThread : L;
-            if (identityThread->userdata)
-            {
-                int identity = (int)lua_tointeger(L, -1);
-                oldIdentity = identityThread->userdata->Identity;
-                oldIdentityCaps = identityThread->userdata->Capabilities;
-                identityThread->userdata->Identity = identity;
-                identityThread->userdata->Capabilities =
-                    identity >= 7 ? MaxCapabilities : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&identity));
-                changedIdentity = true;
-            }
+            hasIdentityOpt = true;
+            requestedIdentity = static_cast<int>(lua_tointeger(L, -1));
         }
         lua_pop(L, 1);
     }
-    if (fakeLine < 2)
-        fakeLine = 2;
-    const char* name = fakeName.empty() ? "FakeCaller" : fakeName.c_str();
-    if (fakeName.empty() && fakeFuncRef != LUA_NOREF)
+
+    st.identityThread = targetThread ? targetThread : L;
+    if (hasIdentityOpt && st.identityThread->userdata)
     {
-        lua_Debug frameInfo;
-        lua_getref(L, fakeFuncRef);
-        const int infoOk = lua_getinfo(L, -1, "n", &frameInfo);
-        if (infoOk != 0 && frameInfo.name != NULL)
+        st.oldIdentity = st.identityThread->userdata->Identity;
+        st.oldIdentityCaps = st.identityThread->userdata->Capabilities;
+        st.identityThread->userdata->Identity = requestedIdentity;
+        st.identityThread->userdata->Capabilities =
+            requestedIdentity >= 7 ? MaxCapabilities : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&requestedIdentity));
+        st.changedIdentity = true;
+
+        const uintptr_t identityPtr =
+            Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
+        if (identityPtr)
         {
-            fakeName = frameInfo.name;
-            name = fakeName.c_str();
+            st.oldTlsIdentity = *reinterpret_cast<uint64_t*>(identityPtr);
+            st.oldTlsCaps = *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities);
+            *reinterpret_cast<uint64_t*>(identityPtr) = static_cast<uint64_t>(requestedIdentity);
+            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) =
+                st.identityThread->userdata->Capabilities;
+            st.changedTls = true;
         }
-        lua_pop(L, 1);
     }
 
-    Closure* callback = clvalue(luaA_toobject(L, 1));
-    LuaTable* savedCallbackEnv = callback ? callback->env : nullptr;
+    st.callback = clvalue(luaA_toobject(L, 1));
+    st.savedCallbackEnv = st.callback ? st.callback->env : nullptr;
     if (hasCustomEnv && top >= 3 && lua_istable(L, 3))
     {
         lua_rawgetfield(L, 3, "env");
         if (lua_istable(L, -1))
+        {
             lua_setfenv(L, 1);
+            st.restoreCallbackEnv = true;
+        }
         else
             lua_pop(L, 1);
     }
-    uint64_t savedTargetCapabilities =
-        targetThread && targetThread->userdata ? targetThread->userdata->Capabilities : 0;
-    int scriptEnvRef = LUA_NOREF;
-    if (targetThread && callback && targetThread->userdata && !targetThread->userdata->Script.expired())
+
+    if (!hasCustomEnv && st.callback &&
+        (scriptOptRef != LUA_NOREF || (targetThread && targetThread->userdata && !targetThread->userdata->Script.expired())))
     {
-        const auto script = *reinterpret_cast<std::shared_ptr<std::uintptr_t*>*>(&targetThread->userdata->Script);
         lua_rawcheckstack(L, 5);
         lua_newtable(L);
-
-        // script env
         const int scriptEnvIdx = lua_gettop(L);
         lua_newtable(L);
-
-        // metatable
-        if (savedCallbackEnv)
+        if (st.savedCallbackEnv)
         {
             luaC_threadbarrier(L);
-            sethvalue(L, L->top, savedCallbackEnv);
+            sethvalue(L, L->top, st.savedCallbackEnv);
             incr_top(L);
             lua_setfield(L, -2, ("__index"));
         }
         lua_setmetatable(L, scriptEnvIdx);
-        Roblox::InstanceBridge::SharedInstance(L, script);
+        if (scriptOptRef != LUA_NOREF)
+            lua_getref(L, scriptOptRef);
+        else
+        {
+            const auto script = *reinterpret_cast<std::shared_ptr<std::uintptr_t*>*>(&targetThread->userdata->Script);
+            Roblox::InstanceBridge::SharedInstance(L, script);
+        }
         lua_setfield(L, scriptEnvIdx, ("script"));
         lua_pushvalue(L, scriptEnvIdx);
-        scriptEnvRef = lua_ref(L, -1);
-
-        // anchor for the call
+        st.scriptEnvRef = lua_ref(L, -1);
         lua_pop(L, 1);
 
-        // ref copy
-        callback->env = hvalue(luaA_toobject(L, scriptEnvIdx));
-        luaC_objbarrier(L, callback, callback->env);
+        st.callback->env = hvalue(luaA_toobject(L, scriptEnvIdx));
+        luaC_objbarrier(L, st.callback, st.callback->env);
+        st.restoreCallbackEnv = true;
         lua_pop(L, 1);
-
-        // script env table
     }
-    if (targetThread && targetThread->userdata)
-    {
+    if (scriptOptRef != LUA_NOREF)
+        lua_unref(L, scriptOptRef);
 
-        // checkcaller classifies a thread as executor-owned when its
-        // capability word reads as MaxCapabilities. A borrowed game thread
-        // can carry that word after earlier identity tests, so make it a
-        // normal game capability for the duration of this call.
+    uint64_t savedTargetCapabilities =
+        targetThread && targetThread->userdata ? targetThread->userdata->Capabilities : 0;
+    if (targetThread && targetThread->userdata && !hasIdentityOpt)
         targetThread->userdata->Capabilities = 0x3FFFFFFFFFFF00ULL;
-    }
-    g_inTrampoline.store(true, std::memory_order_release);
-    if (requestedGameThread)
-        g_trampolineGameThread.fetch_add(1, std::memory_order_acq_rel);
-    LOGF("TrampTrace", "tc enter L=%p target=%p req=%d g_tramp=%d", L, targetThread, requestedGameThread ? 1 : 0,
-         g_trampolineGameThread.load(std::memory_order_acquire));
 
-    // Drop the fakeStack and options tables: stack is [fn, args...].
+    g_inTrampoline.store(true, std::memory_order_release);
+    if (st.requestedGameThread)
+        g_trampolineGameThread.fetch_add(1, std::memory_order_acq_rel);
+
     if (top >= 3)
         lua_remove(L, 3);
     if (top >= 2)
         lua_remove(L, 2);
     const int callArgs = lua_gettop(L) - 1;
-    int status = LUA_ERRRUN;
-    lua_State* execThread = targetThread ? targetThread : L;
-    const bool hasFakeFrame = (fakeFuncRef != LUA_NOREF || fakeLine > 0);
-    if (hasFakeFrame)
-        g_activeFakeFrames[execThread] = {name, fakeLine, fakeFuncRef};
+    st.execThread = targetThread ? targetThread : L;
+    st.hasFakeFrames = !fakeFrames.empty();
+    if (st.hasFakeFrames)
+        g_activeFakeFrames[st.execThread] = std::move(fakeFrames);
 
     if (targetThread)
     {
-
-        // Run the callback inside the supplied game thread so checkcaller
-        // observes a non-executor thread; the script env installed above
-        // supplies the script identity getcallingscript expects.
         const uint8_t oldStatus = targetThread->status;
         const int targetTop = lua_gettop(targetThread);
 
-        // lua_pcall rejects a suspended thread; borrow it for this call and
-        // put its status back afterwards so the scheduler can resume it.
         targetThread->status = 0;
         lua_rawcheckstack(targetThread, callArgs + 1);
         luaC_threadbarrier(targetThread);
@@ -1017,12 +1108,10 @@ int tc(lua_State* L)
             lua_xmove(L, targetThread, 1);
         }
 
-        // The originals are no longer needed on the caller's stack.
         for (int i = 0; i <= callArgs; ++i)
             lua_remove(L, 1);
-        status = lua_pcall(targetThread, callArgs, LUA_MULTRET, 0);
+        const int status = lua_pcall(targetThread, callArgs, LUA_MULTRET, 0);
 
-        // Marshal every result (or the error object) back to the caller.
         const int produced = lua_gettop(targetThread) - targetTop;
         if (produced > 0)
         {
@@ -1031,38 +1120,16 @@ int tc(lua_State* L)
         }
         lua_settop(targetThread, targetTop);
         targetThread->status = oldStatus;
+        if (targetThread->userdata && !hasIdentityOpt)
+            targetThread->userdata->Capabilities = savedTargetCapabilities;
+        CleanupTrampolineCallState(L, st);
+        lua_pushboolean(L, status == LUA_OK);
+        lua_insert(L, 1);
+        return lua_gettop(L);
     }
-    else
-    {
-        status = lua_pcall(L, callArgs, LUA_MULTRET, 0);
-    }
-    if (hasFakeFrame)
-        g_activeFakeFrames.erase(execThread);
-    if (fakeFuncRef != LUA_NOREF)
-        lua_unref(L, fakeFuncRef);
-    if (requestedGameThread)
-        g_trampolineGameThread.fetch_sub(1, std::memory_order_acq_rel);
-    g_inTrampoline.store(false, std::memory_order_release);
-    if (targetThread && targetThread->userdata)
-        targetThread->userdata->Capabilities = savedTargetCapabilities;
-    if (scriptEnvRef != LUA_NOREF)
-    {
-        lua_unref(L, scriptEnvRef);
-    }
-    if (callback && (hasCustomEnv || scriptEnvRef != LUA_NOREF))
-    {
-        callback->env = savedCallbackEnv;
-        if (savedCallbackEnv)
-            luaC_objbarrier(L, callback, savedCallbackEnv);
-    }
-    if (changedIdentity && identityThread && identityThread->userdata)
-    {
-        identityThread->userdata->Identity = oldIdentity;
-        identityThread->userdata->Capabilities = oldIdentityCaps;
-    }
-    lua_pushboolean(L, status == LUA_OK);
-    lua_insert(L, 1);
-    return lua_gettop(L);
+
+    g_trampolineCallStates[L] = st;
+    return lua_pcallyieldable(L, callArgs, LUA_MULTRET, 0);
 }
 
 bool IsHookedClosure(Closure* c)
@@ -1091,8 +1158,12 @@ void register_lib(lua_State* L)
     Environment->make_table_function(L, ("get_hook"), api_gh, Oth::funcnameinc++);
     Environment->make_table_function(L, ("replace_hook"), api_rh, Oth::funcnameinc++);
     lua_setglobal(L, ("oth"));
-    Environment->make_global(L, ("trampoline_call"), tc, Oth::funcnameinc++);
-    Environment->make_global(L, ("trampolinecall"), tc, Oth::funcnameinc++);
+    lua_pushcclosurek(L, tc, ("trampoline_call"), 0, tc_cont);
+    Environment->TrackClosure(clvalue(index2addr(L, -1)));
+    lua_setglobal(L, ("trampoline_call"));
+    lua_pushcclosurek(L, tc, ("trampolinecall"), 0, tc_cont);
+    Environment->TrackClosure(clvalue(index2addr(L, -1)));
+    lua_setglobal(L, ("trampolinecall"));
 }
 
 void ResetLibrary()
@@ -1112,5 +1183,6 @@ void ResetLibrary()
     s_wm.clear();
     s_gc.drop();
     g_activeFakeFrames.clear();
+    g_trampolineCallStates.clear();
 }
 } // namespace Oth

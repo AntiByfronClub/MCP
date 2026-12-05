@@ -24,7 +24,7 @@
 namespace Oth
 {
 int tc(lua_State* L);
-bool TryGetFakeFrame(lua_State* L, std::string& outName, int& outLine, int* outFuncRef = nullptr);
+bool TryGetFakeFrame(lua_State* L, int level, std::string& outName, int& outLine, int* outFuncRef = nullptr);
 } // namespace Oth
 
 namespace Closures
@@ -1600,7 +1600,7 @@ static int debug_info_wrapper(lua_State* L)
 
             if (mapped < 0)
             {
-                if (requested == 2 && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef) &&
+                if (requested >= 2 && Oth::TryGetFakeFrame(L1, requested, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef) &&
                     fakeFrameFuncRef != LUA_NOREF)
                 {
                     hasFakeFrame = true;
@@ -1615,21 +1615,18 @@ static int debug_info_wrapper(lua_State* L)
             else
             {
                 const int physicalLevel = mapped;
+                if (Oth::TryGetFakeFrame(L1, requested, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef))
+                {
+                    hasFakeFrame = true;
+                    if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
+                        fakeFrameWhat = lua_tostring(L, levelIdx + 1);
+                }
                 if (physicalLevel >= 0 && physicalLevel < L1->ci - L1->base_ci)
                 {
                     CallInfo* frame = L1->ci - physicalLevel;
                     if (ttisfunction(frame->func))
                     {
                         Closure* body = clvalue(frame->func);
-                        const bool isTrampolineFrame =
-                            (body && body->isC && body->c.f == Oth::tc) ||
-                            (L1 != L && frame == L1->base_ci);
-                        if (isTrampolineFrame && Oth::TryGetFakeFrame(L1, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef))
-                        {
-                            hasFakeFrame = true;
-                            if (lua_type(L, levelIdx + 1) == LUA_TSTRING)
-                                fakeFrameWhat = lua_tostring(L, levelIdx + 1);
-                        }
                         // Calling a metamethod's saved body from its hook is
                         // still an activation of that same shared metamethod.
                         // Resolve its identity through the active caller only;

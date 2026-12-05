@@ -393,14 +393,19 @@ int PushProperty(lua_State* L, const ObjectRef& ref, const char* key)
             lua_pushnumber(L, o->textSize);
             return 1;
         }
-        if (!strcmp(key, ("Center")))
+        if (!strcmp(key, ("Center")) || !strcmp(key, ("Centered")))
         {
             lua_pushboolean(L, o->center);
             return 1;
         }
-        if (!strcmp(key, ("Outline")))
+        if (!strcmp(key, ("Outline")) || !strcmp(key, ("Outlined")))
         {
             lua_pushboolean(L, o->outline);
+            return 1;
+        }
+        if (!strcmp(key, ("OutlineOpacity")))
+        {
+            lua_pushnumber(L, o->outlineOpacity);
             return 1;
         }
         if (!strcmp(key, ("OutlineColor")))
@@ -544,6 +549,11 @@ int PushProperty(lua_State* L, const ObjectRef& ref, const char* key)
             lua_pushlstring(L, o->imageUri.data(), o->imageUri.size());
             return 1;
         }
+        if (!strcmp(key, ("Loaded")))
+        {
+            lua_pushboolean(L, (o->texSrv != nullptr || !o->imageData.empty()) ? 1 : 0);
+            return 1;
+        }
         break;
     default:
         break;
@@ -624,14 +634,21 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
             o->textSize = (float)luaL_checknumber(L, vidx);
             return;
         }
-        if (!strcmp(key, ("Center")))
+        if (!strcmp(key, ("Center")) || !strcmp(key, ("Centered")))
         {
+            luaL_checktype(L, vidx, LUA_TBOOLEAN);
             o->center = lua_toboolean(L, vidx) != 0;
             return;
         }
-        if (!strcmp(key, ("Outline")))
+        if (!strcmp(key, ("Outline")) || !strcmp(key, ("Outlined")))
         {
+            luaL_checktype(L, vidx, LUA_TBOOLEAN);
             o->outline = lua_toboolean(L, vidx) != 0;
+            return;
+        }
+        if (!strcmp(key, ("OutlineOpacity")))
+        {
+            o->outlineOpacity = (float)luaL_checknumber(L, vidx);
             return;
         }
         if (!strcmp(key, ("OutlineColor")))

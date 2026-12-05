@@ -201,7 +201,13 @@ static bool is_executor_state(lua_State* L)
     if (!L || !L->userdata)
         return false;
 
+    if (Oth::g_trampolineGameThread.load(std::memory_order_acquire) > 0)
+        return false;
+
     auto* data = static_cast<RobloxExtraSpace*>(L->userdata);
+
+    if (Oth::g_inTrampoline.load(std::memory_order_acquire) && data->Capabilities != Shared::MaxCapabilities)
+        return false;
 
     if (data->Capabilities == Shared::MaxCapabilities)
         return true;
@@ -545,6 +551,64 @@ int namecall_hook(lua_State* L)
 static int namecall_cont(lua_State* L, int status)
 {
     return module::core::environment::c_http::http_get_cont(L, status);
+}
+
+static std::unordered_map<Closure*, lua_CFunction> g_extraIndexOriginals;
+static std::shared_mutex g_extraIndexMutex;
+
+static int extra_index_hook(lua_State* L)
+{
+    sync_executor_tls_capabilities(L);
+
+    Closure* cl = curr_func(L);
+    lua_CFunction orig = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lk(g_extraIndexMutex);
+        auto it = g_extraIndexOriginals.find(cl);
+        if (it != g_extraIndexOriginals.end())
+            orig = it->second;
+    }
+
+    if (!orig)
+        return 0;
+
+    if (!is_executor_state(L) || !lua_isstring(L, 2))
+        return orig(L);
+
+    size_t len = 0;
+    const char* str = lua_tolstring(L, 2, &len);
+    std::string scratch;
+    std::string_view key = str ? sanitize_key_view(str, len, scratch) : std::string_view{};
+    if (key.empty())
+        return orig(L);
+
+    const char* keyCStr = scratch.empty() ? key.data() : scratch.c_str();
+    if (Reflection::try_push_overridden_property(L, 1, keyCStr))
+        return 1;
+    Reflection::ScopedScriptable scopedScriptable(L, 1, keyCStr);
+    return orig(L);
+}
+
+void EnsureExtraIndexHook(lua_State* L, int udIndex)
+{
+    udIndex = lua_absindex(L, udIndex);
+    if (!lua_getmetatable(L, udIndex))
+        return;
+    lua_rawgetfield(L, -1, "__index");
+    if (lua_isfunction(L, -1))
+    {
+        Closure* idxCl = clvalue(luaA_toobject(L, -1));
+        if (idxCl && idxCl->isC && idxCl->c.f != index_hook && idxCl->c.f != extra_index_hook)
+        {
+            std::unique_lock<std::shared_mutex> lk(g_extraIndexMutex);
+            if (!g_extraIndexOriginals.contains(idxCl))
+            {
+                g_extraIndexOriginals[idxCl] = idxCl->c.f;
+                idxCl->c.f = extra_index_hook;
+            }
+        }
+    }
+    lua_pop(L, 2);
 }
 
 bool IsInstanceNamecallFunction(lua_CFunction function)

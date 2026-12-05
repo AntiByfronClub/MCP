@@ -45,6 +45,7 @@ struct Object
     float textSize = 13.0f;
     bool center = false;
     bool outline = false;
+    float outlineOpacity = 1.0f;
     float outR = 0.0f, outG = 0.0f, outB = 0.0f;
     float posX = 0.0f, posY = 0.0f;
     int font = 0;
