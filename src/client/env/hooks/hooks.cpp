@@ -396,7 +396,6 @@ static int PreloadCallbackFilter(lua_State* L)
         lua_pushvalue(L, 1);
         lua_rawget(L, lua_upvalueindex(2));
         const bool skip = lua_toboolean(L, -1) != 0;
-        LOGF("Hooks", "PreloadCb asset=%s skip=%d argc=%d", lua_tostring(L, 1), skip ? 1 : 0, lua_gettop(L));
         lua_pop(L, 1);
         if (skip)
             return 0;
@@ -550,9 +549,6 @@ static void CollectHiddenAssetSet(lua_State* L, int hiddenRef, int setIdx)
         ("getDescendants"));
     lua_pushvalue(L, guiIdx);
     const int dStatus = lua_pcall(L, 1, 1, 0);
-    LOGF("Hooks", "hiddenGui GetDescendants status=%d n=%d err=%s", dStatus,
-         lua_istable(L, -1) ? static_cast<int>(lua_objlen(L, -1)) : -1,
-         (dStatus != LUA_OK && lua_isstring(L, -1)) ? lua_tostring(L, -1) : "-");
     if (dStatus == LUA_OK && lua_istable(L, -1))
     {
         const int descIdx = lua_gettop(L);
@@ -591,9 +587,6 @@ static void CollectHiddenAssetSet(lua_State* L, int hiddenRef, int setIdx)
 static void FilterPreloadAsyncList(lua_State* L, int listIdx)
 {
     const int absList = lua_absindex(L, listIdx);
-    LOGF("Hooks", "FilterPreloadAsyncList enter top=%d t2=%s t3=%s hiddenRef=%d", lua_gettop(L),
-         luaL_typename(L, 2), lua_gettop(L) >= 3 ? luaL_typename(L, 3) : "none",
-         Shared::HiddenGuiRef.load(std::memory_order_acquire));
     if (!lua_istable(L, absList))
         return;
 
@@ -623,17 +616,6 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
         lua_xmove(W, L, 1);
         lua_replace(L, setIdx);
         lua_pop(E, 1); // release the worker thread
-    }
-    {
-        int setCount = 0;
-        lua_pushnil(L);
-        while (lua_next(L, setIdx) != 0)
-        {
-            ++setCount;
-            lua_pop(L, 1);
-        }
-        LOGF("Hooks", "PreloadAsync wrap: listLen=%d hiddenAssets=%d", static_cast<int>(lua_objlen(L, absList)),
-             setCount);
     }
     lua_pushvalue(L, 3);
     lua_pushvalue(L, setIdx);

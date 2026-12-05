@@ -529,6 +529,16 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
     }
 
     const bool noCache = lua_toboolean(L, urlIndex + 1) != 0;
+    const bool explicitCache = lua_isboolean(L, urlIndex + 1) && !noCache;
+    if (explicitCache)
+    {
+        std::string cached;
+        if (http_cache_lookup(url, cached))
+        {
+            lua_pushlstring(L, cached.data(), cached.size());
+            return 1;
+        }
+    }
 
     std::string game_id;
     std::string place_id;

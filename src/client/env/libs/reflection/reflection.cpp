@@ -950,7 +950,10 @@ int isscriptable(lua_State* L)
 
     uintptr_t inst = 0, prop = 0;
     if (!resolve_property(L, inst, prop) || !prop)
-        luaL_error(L, ("Property '%s' does not exist"), prop_name);
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
 
     auto instIt = scriptable_overrides.find(inst);
     if (instIt != scriptable_overrides.end())
@@ -976,7 +979,10 @@ int setscriptable(lua_State* L)
 
     uintptr_t inst = 0, prop = 0;
     if (!resolve_property(L, inst, prop) || !prop)
-        luaL_error(L, ("Property '%s' does not exist"), prop_name);
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
 
     bool wasScriptable = read_scriptable_flag(prop);
     auto instIt = scriptable_overrides.find(inst);

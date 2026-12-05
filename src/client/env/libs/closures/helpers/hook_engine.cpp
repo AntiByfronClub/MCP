@@ -736,9 +736,55 @@ static inline int call_hook_body(lua_State* L, int reference)
     return result;
 }
 
+void SetPreserveFrameIdentity(Closure* target, bool value)
+{
+    if (!target)
+        return;
+    std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+    auto it = HookRecords.find(target);
+    if (it != HookRecords.end())
+        it->second.PreserveFrameIdentity = value;
+}
+
+static bool TryForwardBadInstanceMetamethodCall(lua_State* L, Closure* current, int& outRes)
+{
+    int originalRef = LUA_NOREF;
+    bool isNamecall = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+        auto it = HookRecords.find(current);
+        if (it == HookRecords.end() || !it->second.PreserveFrameIdentity || !it->second.OriginalClosure ||
+            !it->second.OriginalClosure->isC)
+            return false;
+        isNamecall = IsInstanceNamecallFunction(it->second.OriginalClosure->c.f);
+        originalRef = it->second.OriginalRef;
+    }
+
+    const int nargs = lua_gettop(L);
+    const char* tn = nargs >= 1 ? luaL_typename(L, 1) : nullptr;
+    const bool badSelf = nargs < 1 || !tn || std::strcmp(tn, ("Instance")) != 0;
+    const bool badKey = isNamecall ? (L->namecall == nullptr) : (nargs < 2 || lua_type(L, 2) != LUA_TSTRING);
+    if (!badSelf && !badKey)
+        return false;
+
+    lua_getref(L, originalRef);
+    Closure* orig = to_closure(L, -1);
+    lua_pop(L, 1);
+    if (orig && orig->isC && orig->c.f)
+    {
+        outRes = orig->c.f(L);
+        return true;
+    }
+    return false;
+}
+
 inline int NewCClosureDispatcher(lua_State* L)
 {
     Closure* current = curr_func(L);
+    int fwdRes = 0;
+    if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
+        return fwdRes;
+
     auto it = NewCClosureRefs.find(current);
     if (it == NewCClosureRefs.end() || it->second.FunctionRef == LUA_NOREF)
     {
@@ -751,26 +797,14 @@ inline int NewCClosureDispatcher(lua_State* L)
 inline int HookCDispatcher(lua_State* L)
 {
     Closure* current = curr_func(L);
+    int fwdRes = 0;
+    if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
+        return fwdRes;
+
     auto it = HookRecords.find(current);
     if (it == HookRecords.end() || it->second.HookRef == LUA_NOREF)
     {
         luaL_error(L, ("hookfunction: missing hook"));
-    }
-
-    if (it->second.PreserveFrameIdentity && it->second.OriginalClosure && it->second.OriginalClosure->isC)
-    {
-        const int nargs = lua_gettop(L);
-        const char* tn = nargs >= 1 ? luaL_typename(L, 1) : nullptr;
-        const bool badSelf = nargs < 1 || !tn || std::strcmp(tn, ("Instance")) != 0;
-        const bool badKey = nargs < 2 || lua_type(L, 2) != LUA_TSTRING;
-        if (badSelf || badKey)
-        {
-            lua_getref(L, it->second.OriginalRef);
-            Closure* orig = to_closure(L, -1);
-            lua_pop(L, 1);
-            if (orig && orig->isC && orig->c.f)
-                return orig->c.f(L);
-        }
     }
 
     return call_hook_body(L, it->second.HookRef);

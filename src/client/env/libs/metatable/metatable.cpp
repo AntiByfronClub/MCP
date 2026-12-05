@@ -255,11 +255,20 @@ inline int hookmetamethod(lua_State* L)
     }
 
     const int current = lua_gettop(L);
+    Closure* targetCl = clvalue(index2addr(L, current));
+    const bool isInstanceMm =
+        lua_isuserdata(L, 1) && (std::strcmp(method, ("__namecall")) == 0 || std::strcmp(method, ("__index")) == 0 ||
+                                 std::strcmp(method, ("__newindex")) == 0);
+
     lua_pushcfunction(L, Closures::hookfunction, ("hookmetamethod"));
     lua_pushvalue(L, current);
     lua_pushvalue(L, 3);
-    lua_call(L, 2, 1);
-    return 1;
+    lua_call(L, 2, 2);
+
+    if (isInstanceMm)
+        Closures::SetPreserveFrameIdentity(targetCl, true);
+
+    return 2;
 }
 
 int iswritable(lua_State* L)

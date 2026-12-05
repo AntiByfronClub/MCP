@@ -147,6 +147,7 @@ void ensure_debug_traceback_hook(lua_State* L);
 void ensure_fenv_globals(lua_State* L);
 void EnsureInvokeSecurityHook(lua_State* L);
 bool IsExecutorClosure(Closure* closure);
+void SetPreserveFrameIdentity(Closure* target, bool value);
 
 int loadstring(lua_State* L);
 int hookfunction(lua_State* L, int targetIndex, int hookIndex);
